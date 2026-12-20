@@ -1,0 +1,738 @@
+"""Unit tests for pure-REST `fu bbs` commands."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from typer.testing import CliRunner
+
+from fuckuestc_cli.errors import ExitCode
+from fuckuestc_cli.http_client import set_test_sleep, set_test_transport
+from fuckuestc_cli.main import app
+
+runner = CliRunner()
+
+
+@pytest.fixture(autouse=True)
+def isolated_cli_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    cfg_dir = tmp_path / "fuckuestc-cfg"
+    monkeypatch.setenv("FUCKUESTC_CONFIG_DIR", str(cfg_dir))
+    monkeypatch.setenv("FUCKUESTC_TOKEN", "fuk_bbs_unit_token")
+    monkeypatch.setenv("FUCKUESTC_BBS_URL", "https://bbs.fuckuestc.com")
+    monkeypatch.setenv("FUCKUESTC_WIKI_URL", "https://fuckuestc.com")
+    monkeypatch.setenv("FUCKUESTC_ACCOUNT_URL", "https://account.fuckuestc.com")
+    set_test_sleep(lambda _s: None)
+    yield cfg_dir
+    set_test_transport(None)
+    set_test_sleep(None)
+
+
+def _install_mock(handler) -> list[httpx.Request]:
+    seen: list[httpx.Request] = []
+
+    def _wrapped(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return handler(request)
+
+    set_test_transport(httpx.MockTransport(_wrapped))
+    return seen
+
+
+def test_bbs_health_and_discovery_routes() -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/mcp/health":
+            assert "authorization" not in req.headers
+            return httpx.Response(200, json={"status": "ok", "server": "bbs-archive-search"})
+        if req.url.path == "/api/latest":
+            assert req.headers["authorization"] == "Bearer fuk_bbs_unit_token"
+            assert req.url.params["page"] == "2"
+            assert req.url.params["limit"] == "15"
+            assert req.url.params["forum_id"] == "70"
+            assert req.url.params["sort"] == "created"
+            assert req.url.params["filter_ads"] == "1"
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "thread_id": 1001,
+                        "forum_id": 70,
+                        "forum_name": "程序员之家",
+                        "subject": "Rust vs Python",
+                        "author": "alice",
+                        "reply_count": 12,
+                        "latest_post_at": 1700000100,
+                    }
+                ],
+            )
+        if req.url.path == "/api/hot":
+            assert req.url.params["window"] == "7d"
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "thread_id": 2002,
+                        "forum_name": "水手之家",
+                        "subject": "本周热帖",
+                        "author": "bob",
+                        "reply_count": 88,
+                        "latest_post_at": 1700000200,
+                    }
+                ],
+            )
+        if req.url.path == "/api/forums":
+            assert req.url.params["limit"] == "50"
+            assert req.url.params["offset"] == "10"
+            return httpx.Response(
+                200,
+                json={
+                    "limit": 50,
+                    "offset": 10,
+                    "has_more": False,
+                    "counts_complete": True,
+                    "forums": [
+                        {
+                            "forum_id": 25,
+                            "forum_name": "水手之家",
+                            "thread_count": 1200,
+                            "reply_count": 34000,
+                            "latest_post_at": 1700000300,
+                        }
+                    ],
+                },
+            )
+        if req.url.path == "/api/forums/25/threads":
+            assert req.url.params["sort"] == "hot"
+            assert req.url.params["limit"] == "10"
+            return httpx.Response(
+                200,
+                json={
+                    "scope": "forum",
+                    "forum_id": 25,
+                    "sort": "hot",
+                    "limit": 10,
+                    "offset": 0,
+                    "has_more": False,
+                    "threads": [
+                        {
+                            "thread_id": 3003,
+                            "forum_id": 25,
+                            "forum_name": "水手之家",
+                            "subject": "置顶指南",
+                            "author": "carol",
+                            "reply_count": 40,
+                            "latest_post_at": 1700000400,
+                        }
+                    ],
+                },
+            )
+        raise AssertionError(f"Unexpected request: {req.method} {req.url}")
+
+    _install_mock(handler)
+
+    res_health = runner.invoke(app, ["bbs", "health", "--json"])
+    assert res_health.exit_code == 0, res_health.output
+    assert json.loads(res_health.stdout)["status"] == "ok"
+
+    res_latest = runner.invoke(
+        app,
+        ["bbs", "latest", "--page", "2", "--limit", "15", "--forum-id", "70", "--sort", "created", "--filter-ads", "--json"],
+    )
+    assert res_latest.exit_code == 0, res_latest.output
+    assert json.loads(res_latest.stdout)[0]["thread_id"] == 1001
+
+    res_hot = runner.invoke(app, ["bbs", "hot", "--window", "7d", "--json"])
+    assert res_hot.exit_code == 0, res_hot.output
+    assert json.loads(res_hot.stdout)[0]["thread_id"] == 2002
+
+    res_forums = runner.invoke(app, ["bbs", "forums", "--limit", "50", "--offset", "10", "--json"])
+    assert res_forums.exit_code == 0, res_forums.output
+    assert json.loads(res_forums.stdout)["forums"][0]["forum_id"] == 25
+
+    res_fthreads = runner.invoke(app, ["bbs", "forum", "threads", "25", "--sort", "hot", "--limit", "10", "--json"])
+    assert res_fthreads.exit_code == 0, res_fthreads.output
+    assert json.loads(res_fthreads.stdout)["threads"][0]["thread_id"] == 3003
+
+
+def test_bbs_search_filters_and_all_pagination() -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        assert req.url.path == "/api/search"
+        assert req.url.params["q"] == "保研"
+        assert req.url.params["scope"] == "title"
+        assert req.url.params["author"] == "alice"
+        assert req.url.params["author_id"] == "42"
+        assert req.url.params["forum_id"] == "199"
+        assert req.url.params["thread_id"] == "9000"
+        assert req.url.params["after"] == "2024-01-01"
+        assert req.url.params["before"] == "2024-12-31"
+        assert req.url.params["has_images"] == "1"
+        assert req.url.params["has_attachments"] == "1"
+        assert req.url.params["sort"] == "relevance"
+
+        offset = int(req.url.params["offset"])
+        if offset == 0:
+            return httpx.Response(
+                200,
+                json={
+                    "query": "保研",
+                    "timed_out": False,
+                    "partial": False,
+                    "has_more": True,
+                    "results": [
+                        {"thread_id": 9000, "sequence_no": 1, "subject": "保研经验 A", "author": "alice"},
+                        {"thread_id": 9000, "sequence_no": 2, "subject": "保研经验 B", "author": "alice"},
+                    ],
+                },
+            )
+        assert offset == 2
+        return httpx.Response(
+            200,
+            json={
+                "query": "保研",
+                "timed_out": False,
+                "partial": False,
+                "has_more": False,
+                "results": [
+                    {"thread_id": 9000, "sequence_no": 3, "subject": "保研经验 C", "author": "alice"},
+                ],
+            },
+        )
+
+    seen = _install_mock(handler)
+    res = runner.invoke(
+        app,
+        [
+            "bbs",
+            "search",
+            "保研",
+            "--scope",
+            "title",
+            "--author",
+            "alice",
+            "--author-id",
+            "42",
+            "--forum-id",
+            "199",
+            "--thread-id",
+            "9000",
+            "--after",
+            "2024-01-01",
+            "--before",
+            "2024-12-31",
+            "--has-images",
+            "--has-attachments",
+            "--sort",
+            "relevance",
+            "--limit",
+            "2",
+            "--all",
+            "--json",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert len(seen) == 2
+    payload = json.loads(res.stdout)
+    assert payload["has_more"] is False
+    assert [r["sequence_no"] for r in payload["results"]] == [1, 2, 3]
+
+
+@pytest.mark.parametrize(
+    "incomplete_flags",
+    [
+        {"timed_out": True, "partial": False, "warning": "FTS deadline exceeded"},
+        {"timed_out": False, "partial": True},
+    ],
+)
+def test_bbs_search_incomplete_raises_exit_code_8(incomplete_flags: dict[str, Any]) -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        assert req.url.path == "/api/search"
+        return httpx.Response(
+            200,
+            json={
+                "query": "高频词",
+                "results": [],
+                "has_more": False,
+                **incomplete_flags,
+            },
+        )
+
+    _install_mock(handler)
+    res = runner.invoke(app, ["bbs", "search", "高频词", "--json"])
+    assert res.exit_code == ExitCode.INCOMPLETE
+    assert res.exit_code == 8
+
+
+def test_bbs_search_requires_query_or_filter() -> None:
+    res = runner.invoke(app, ["bbs", "search"])
+    assert res.exit_code == ExitCode.USAGE
+
+
+def test_bbs_thread_read_default_full_excerpt_compat_and_multipage_stitch(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        assert req.url.path == "/api/threads/5555"
+        if req.url.params.get("full") != "1":
+            assert "full" not in req.url.params
+            p_num = int(req.url.params["page"])
+            p_size = int(req.url.params["page_size"])
+            return httpx.Response(
+                200,
+                json={
+                    "thread": {"thread_id": 5555, "subject": "整帖测试", "author": "op"},
+                    "page": p_num,
+                    "page_size": p_size,
+                    "has_more": False,
+                    "posts": [{"sequence_no": 1, "author": "op", "content": "摘要一楼", "content_truncated": False}],
+                },
+            )
+
+        offset = int(req.url.params["offset"])
+        limit_val = int(req.url.params["limit"])
+        max_chars_val = int(req.url.params["max_chars"])
+        thread_meta = {"thread_id": 5555, "subject": "整帖测试", "author": "op", "forum_name": "程序员之家"}
+
+        # Default bare `fu bbs thread read 5555` sends full=1&offset=0&limit=100&max_chars=80000
+        if limit_val == 100 and max_chars_val == 80000:
+            assert offset == 0
+            return httpx.Response(
+                200,
+                json={
+                    "thread": thread_meta,
+                    "offset": 0,
+                    "limit": 100,
+                    "max_characters": 80000,
+                    "post_count": 5,
+                    "returned_post_count": 2,
+                    "returned_characters": 10,
+                    "complete": False,
+                    "has_more": True,
+                    "next_offset": 2,
+                    "truncated_by": ["max_characters"],
+                    "posts": [
+                        {"sequence_no": 1, "source_post_id": "p1", "author": "op", "content": "默认完整一楼"},
+                        {"sequence_no": 2, "source_post_id": "p2", "author": "u2", "content": "默认完整二楼"},
+                    ],
+                },
+            )
+
+        assert limit_val == 2
+        assert max_chars_val == 5000
+        if offset == 0:
+            return httpx.Response(
+                200,
+                json={
+                    "thread": thread_meta,
+                    "offset": 0,
+                    "limit": 2,
+                    "max_characters": 5000,
+                    "post_count": 5,
+                    "returned_post_count": 2,
+                    "returned_characters": 10,
+                    "complete": False,
+                    "has_more": True,
+                    "next_offset": 2,
+                    "truncated_by": ["limit"],
+                    "posts": [
+                        {"sequence_no": 1, "source_post_id": "p1", "author": "op", "content": "1楼完整"},
+                        {"sequence_no": 2, "source_post_id": "p2", "author": "u2", "content": "2楼完整"},
+                    ],
+                },
+            )
+        if offset == 2:
+            return httpx.Response(
+                200,
+                json={
+                    "thread": thread_meta,
+                    "offset": 2,
+                    "limit": 2,
+                    "max_characters": 5000,
+                    "post_count": 5,
+                    "returned_post_count": 2,
+                    "returned_characters": 10,
+                    "complete": False,
+                    "has_more": True,
+                    "next_offset": 4,
+                    "truncated_by": ["max_characters"],
+                    "posts": [
+                        {"sequence_no": 3, "source_post_id": "p3", "author": "u3", "content": "3楼超长"},
+                        {"sequence_no": 4, "source_post_id": "p4", "author": "u4", "content": "4楼完整"},
+                    ],
+                },
+            )
+        assert offset == 4
+        return httpx.Response(
+            200,
+            json={
+                "thread": thread_meta,
+                "offset": 4,
+                "limit": 2,
+                "max_characters": 5000,
+                "post_count": 5,
+                "returned_post_count": 1,
+                "returned_characters": 4,
+                "complete": True,
+                "has_more": False,
+                "next_offset": None,
+                "truncated_by": [],
+                "posts": [
+                    {"sequence_no": 5, "source_post_id": "p5", "author": "u5", "content": "5楼收尾"},
+                ],
+            },
+        )
+
+    seen = _install_mock(handler)
+
+    # 1. Bare `fu bbs thread read 5555 --json` -> defaults to ?full=1&offset=0 (no stderr hint in --json)
+    res_bare = runner.invoke(app, ["bbs", "thread", "read", "5555", "--json"])
+    assert res_bare.exit_code == 0, res_bare.output
+    assert seen[-1].url.params.get("full") == "1"
+    assert seen[-1].url.params.get("offset") == "0"
+    assert json.loads(res_bare.stdout)["posts"][0]["content"] == "默认完整一楼"
+
+    # 2. Table mode with has_more=True emits helpful pagination hint to stderr
+    capsys.readouterr()
+    res_table_hint = runner.invoke(app, ["-f", "table", "bbs", "thread", "read", "5555"])
+    assert res_table_hint.exit_code == 0, res_table_hint.output
+    combined_err = (getattr(res_table_hint, "stderr", "") or res_table_hint.output) + capsys.readouterr().err
+    assert "--all" in combined_err and "--offset 2" in combined_err
+
+    # 3. `--page 1 --page-size 10` and `--excerpt` still request excerpt mode
+    res_excerpt = runner.invoke(app, ["bbs", "thread", "read", "5555", "--page", "1", "--page-size", "10", "--json"])
+    assert res_excerpt.exit_code == 0, res_excerpt.output
+    assert "full" not in seen[-1].url.params
+    assert seen[-1].url.params["page"] == "1"
+    assert seen[-1].url.params["page_size"] == "10"
+    assert json.loads(res_excerpt.stdout)["posts"][0]["content"] == "摘要一楼"
+
+    res_excerpt_flag = runner.invoke(app, ["bbs", "thread", "read", "5555", "--excerpt", "--json"])
+    assert res_excerpt_flag.exit_code == 0, res_excerpt_flag.output
+    assert "full" not in seen[-1].url.params
+    assert seen[-1].url.params["page"] == "1"
+    assert seen[-1].url.params["page_size"] == "20"
+
+    # 4. Conflicting `--excerpt --full` -> ExitCode.USAGE (2)
+    res_conflict = runner.invoke(app, ["bbs", "thread", "read", "5555", "--excerpt", "--full"])
+    assert res_conflict.exit_code == ExitCode.USAGE
+
+    # 5. `--full --all` multi-page stitch
+    before_count = len(seen)
+    res_full = runner.invoke(
+        app,
+        ["bbs", "thread", "read", "5555", "--full", "--limit", "2", "--max-chars", "5000", "--all", "--json"],
+    )
+    assert res_full.exit_code == 0, res_full.output
+    assert len(seen) - before_count == 3
+    stitched = json.loads(res_full.stdout)
+    assert stitched["complete"] is True
+    assert stitched["has_more"] is False
+    assert stitched["next_offset"] is None
+    assert stitched["returned_post_count"] == 5
+    assert [p["sequence_no"] for p in stitched["posts"]] == [1, 2, 3, 4, 5]
+    assert [p["content"] for p in stitched["posts"]] == ["1楼完整", "2楼完整", "3楼超长", "4楼完整", "5楼收尾"]
+
+
+def test_bbs_attachment_and_media_redirect_download_strips_auth_header(tmp_path: Path) -> None:
+    png_bytes = b"\x89PNG\r\n\x1a\nfake-attachment-payload"
+    gif_bytes = b"GIF89afake-emoji"
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.host == "bbs.fuckuestc.com":
+            # Internal BBS host MUST receive the Bearer token
+            assert req.headers.get("authorization") == "Bearer fuk_bbs_unit_token"
+            if req.url.path == "/api/attachment/77":
+                return httpx.Response(200, json={"attachment_id": 77, "url": "https://s3.ews.example.com/att/77.png"})
+            if req.url.path == "/attachment-preview/77":
+                # Same-origin fallback hop first
+                return httpx.Response(302, headers={"Location": "/attachment/77"})
+            if req.url.path == "/attachment/77":
+                # Cross-origin presigned S3 redirect
+                return httpx.Response(
+                    302,
+                    headers={"Location": "https://s3.ews.example.com/bucket/77.png?X-Amz-Signature=deadbeef"},
+                )
+            if req.url.path == "/api/media/emoji/a-12":
+                return httpx.Response(200, json={"url": "https://cdn.ews.example.com/emoji/a-12.gif"})
+            if req.url.path == "/emoji/a-12":
+                return httpx.Response(
+                    302,
+                    headers={"Location": "https://cdn.ews.example.com/emoji/a-12.gif?sig=123"},
+                )
+        if req.url.host in ("s3.ews.example.com", "cdn.ews.example.com"):
+            # External S3/CDN host MUST NOT receive internal Bearer or Cookie headers!
+            assert "authorization" not in req.headers
+            assert "cookie" not in req.headers
+            if req.url.path == "/bucket/77.png":
+                return httpx.Response(200, content=png_bytes, headers={"Content-Type": "image/png"})
+            if req.url.path == "/emoji/a-12.gif":
+                return httpx.Response(200, content=gif_bytes, headers={"Content-Type": "image/gif"})
+        raise AssertionError(f"Unexpected request: {req.method} {req.url}")
+
+    seen = _install_mock(handler)
+
+    res_info = runner.invoke(app, ["bbs", "attachment", "info", "77", "--json"])
+    assert res_info.exit_code == 0, res_info.output
+    assert json.loads(res_info.stdout)["attachment_id"] == 77
+
+    att_out = tmp_path / "downloads" / "att77.png"
+    res_dl = runner.invoke(
+        app,
+        ["bbs", "attachment", "download", "77", "-o", str(att_out), "--preview", "--json"],
+    )
+    assert res_dl.exit_code == 0, res_dl.output
+    assert att_out.read_bytes() == png_bytes
+    dl_payload = json.loads(res_dl.stdout)
+    assert dl_payload["bytes"] == len(png_bytes)
+    assert dl_payload["preview"] is True
+
+    res_murl = runner.invoke(app, ["bbs", "media", "url", "emoji", "a-12", "--json"])
+    assert res_murl.exit_code == 0, res_murl.output
+    assert "a-12.gif" in json.loads(res_murl.stdout)["url"]
+
+    emoji_out = tmp_path / "downloads" / "a-12.gif"
+    res_mdl = runner.invoke(app, ["bbs", "media", "download", "emoji", "a-12", "-o", str(emoji_out), "--json"])
+    assert res_mdl.exit_code == 0, res_mdl.output
+    assert emoji_out.read_bytes() == gif_bytes
+    assert any(r.url.host == "s3.ews.example.com" for r in seen)
+    assert any(r.url.host == "cdn.ews.example.com" for r in seen)
+
+
+def test_bbs_bookmarks_and_read_progress_lifecycle(tmp_path: Path) -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "GET" and req.url.path == "/bookmarks/export":
+            fmt = req.url.params.get("format")
+            if fmt == "markdown":
+                return httpx.Response(200, text="# 清水河畔归档收藏\n\n1. [测试帖](/thread/101)\n")
+            return httpx.Response(
+                200,
+                json={
+                    "exported_at": "2026-12-11T00:00:00Z",
+                    "total": 1,
+                    "bookmarks": [
+                        {
+                            "thread_id": 101,
+                            "source_post_id": "",
+                            "type": "thread",
+                            "title": "测试帖",
+                            "author": "alice",
+                            "pinned": True,
+                            "tags": ["精华"],
+                            "note": "好帖",
+                        }
+                    ],
+                },
+            )
+        if req.method == "GET" and req.url.path == "/api/bookmarks/state":
+            assert req.url.params["thread_ids"] == "101,102"
+            return httpx.Response(200, json={"csrf": "tok", "bookmarks": [{"thread_id": 101, "source_post_id": ""}]})
+        if req.method == "POST" and req.url.path == "/api/bookmarks/toggle":
+            body = json.loads(req.content)
+            assert body == {"thread_id": 101, "source_post_id": "p9"}
+            return httpx.Response(200, json={"ok": True, "bookmarked": True, **body})
+        if req.method == "POST" and req.url.path == "/api/bookmarks/meta":
+            body = json.loads(req.content)
+            assert body == {
+                "thread_id": 101,
+                "source_post_id": "",
+                "note": "收藏备注",
+                "pinned": True,
+                "tags": ["历史", "精华"],
+            }
+            return httpx.Response(200, json={"ok": True, **body})
+        if req.method == "POST" and req.url.path == "/api/bookmarks/remove":
+            body = json.loads(req.content)
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "removed": True,
+                    "thread_id": body["thread_id"],
+                    "source_post_id": body["source_post_id"],
+                    "bookmark": {
+                        "thread_id": body["thread_id"],
+                        "source_post_id": body["source_post_id"],
+                        "note": "原备注",
+                        "pinned": True,
+                        "tags": ["精华"],
+                        "created_at": 1700000000,
+                        "updated_at": 1700000050,
+                    },
+                },
+            )
+        if req.method == "POST" and req.url.path == "/api/bookmarks/restore":
+            body = json.loads(req.content)
+            assert body["thread_id"] == 101
+            assert body["note"] == "原备注"
+            assert body["pinned"] is True
+            assert body["tags"] == ["精华"]
+            return httpx.Response(200, json={"ok": True, "restored": True, **body})
+        if req.method == "POST" and req.url.path == "/api/bookmarks/bulk":
+            body = json.loads(req.content)
+            assert body == {
+                "action": "add_tags",
+                "items": [
+                    {"thread_id": 101, "source_post_id": ""},
+                    {"thread_id": 102, "source_post_id": "p5"},
+                ],
+                "tags": ["必看"],
+            }
+            return httpx.Response(200, json={"ok": True, "updated": 2})
+        if req.method == "POST" and req.url.path == "/api/bookmarks/tags":
+            body = json.loads(req.content)
+            return httpx.Response(200, json={"ok": True, "action": body["action"], "tags": []})
+        if req.method == "GET" and req.url.path == "/api/read-progress/state":
+            assert req.url.params["scope"] == "forum:25"
+            return httpx.Response(200, json={"scope": "forum:25", "dismissed_before_ts": 0, "progress": {}})
+        if req.method == "POST" and req.url.path == "/api/read-progress/sync":
+            body = json.loads(req.content)
+            assert len(body["entries"]) == 1
+            assert body["entries"][0]["thread_id"] == 101
+            assert body["entries"][0]["last_floor"] == 30
+            assert body["entries"][0]["last_page"] == 2
+            assert body["entries"][0]["total_posts"] == 35
+            return httpx.Response(200, json={"ok": True, "accepted": 1})
+        if req.method == "POST" and req.url.path == "/api/read-progress/dismiss":
+            body = json.loads(req.content)
+            assert body == {"scope": "all", "undo": True, "before_ts": 1700000000}
+            return httpx.Response(200, json={"ok": True, "dismissed_before_ts": 1700000000})
+        raise AssertionError(f"Unexpected request: {req.method} {req.url}")
+
+    _install_mock(handler)
+
+    assert runner.invoke(app, ["bbs", "bookmark", "list", "--pinned", "--tag", "精华", "--json"]).exit_code == 0
+
+    md_export = tmp_path / "bookmarks.md"
+    res_exp = runner.invoke(app, ["bbs", "bookmark", "export", "--format", "markdown", "-o", str(md_export), "--json"])
+    assert res_exp.exit_code == 0, res_exp.output
+    assert "清水河畔归档收藏" in md_export.read_text(encoding="utf-8")
+
+    assert runner.invoke(app, ["bbs", "bookmark", "state", "--thread-ids", "101,102", "--json"]).exit_code == 0
+    assert runner.invoke(app, ["bbs", "bookmark", "toggle", "101", "--post-id", "p9", "--json"]).exit_code == 0
+    assert (
+        runner.invoke(
+            app,
+            ["bbs", "bookmark", "meta", "101", "--note", "收藏备注", "--pin", "--tags", "历史,精华", "--json"],
+        ).exit_code
+        == 0
+    )
+
+    res_rm = runner.invoke(app, ["bbs", "bookmark", "rm", "101", "--json"])
+    assert res_rm.exit_code == 0, res_rm.output
+    snap_file = tmp_path / "rm_snap.json"
+    snap_file.write_text(res_rm.stdout, encoding="utf-8")
+
+    res_restore = runner.invoke(app, ["bbs", "bookmark", "restore", "--file", str(snap_file), "--json"])
+    assert res_restore.exit_code == 0, res_restore.output
+    assert json.loads(res_restore.stdout)["restored"] is True
+
+    assert (
+        runner.invoke(
+            app,
+            ["bbs", "bookmark", "bulk", "add_tags", "--items", "101,102:p5", "--tags", "必看", "--json"],
+        ).exit_code
+        == 0
+    )
+    assert runner.invoke(app, ["bbs", "bookmark", "tag", "rename", "精华", "典藏", "--json"]).exit_code == 0
+    assert runner.invoke(app, ["bbs", "bookmark", "tag", "rm", "典藏", "--json"]).exit_code == 0
+
+    assert runner.invoke(app, ["bbs", "progress", "state", "--scope", "forum:25", "--json"]).exit_code == 0
+    assert (
+        runner.invoke(
+            app,
+            [
+                "bbs",
+                "progress",
+                "sync",
+                "--thread-id",
+                "101",
+                "--last-floor",
+                "30",
+                "--last-page",
+                "2",
+                "--total-posts",
+                "35",
+                "--json",
+            ],
+        ).exit_code
+        == 0
+    )
+    assert (
+        runner.invoke(
+            app,
+            ["bbs", "progress", "dismiss", "--scope", "all", "--before-ts", "1700000000", "--undo", "--json"],
+        ).exit_code
+        == 0
+    )
+
+
+def test_bbs_insufficient_scope_maps_to_exit_code_4() -> None:
+    def handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            403,
+            json={
+                "error": "INSUFFICIENT_SCOPE",
+                "required_scope": "write",
+                "message": "Write scope required for bookmark modifications",
+            },
+        )
+
+    _install_mock(handler)
+    res = runner.invoke(app, ["bbs", "bookmark", "toggle", "101", "--json"])
+    assert res.exit_code == ExitCode.PERMISSION
+    assert res.exit_code == 4
+
+
+def test_bbs_forums_timeout_and_thread_stall_and_markdown_table_formats() -> None:
+    # 1. forums timed_out=True -> ExitCode.INCOMPLETE (8)
+    _install_mock(
+        lambda _r: httpx.Response(200, json={"forums": [], "timed_out": True, "partial": True})
+    )
+    res_to = runner.invoke(app, ["bbs", "forums", "--json"])
+    assert res_to.exit_code == ExitCode.INCOMPLETE
+
+    # 2. thread read --full --all stalled pagination -> ExitCode.INCOMPLETE (8)
+    _install_mock(
+        lambda _r: httpx.Response(
+            200,
+            json={
+                "thread": {"thread_id": 10, "subject": "Stalled"},
+                "offset": 0,
+                "complete": False,
+                "has_more": True,
+                "next_offset": 0,
+                "posts": [{"sequence_no": 1, "author": "a", "content": "x"}],
+            },
+        )
+    )
+    res_stall = runner.invoke(app, ["bbs", "thread", "read", "10", "--full", "--all", "--json"])
+    assert res_stall.exit_code == ExitCode.INCOMPLETE
+
+    # 3. Markdown and JSONL output rendering on thread read
+    _install_mock(
+        lambda _r: httpx.Response(
+            200,
+            json={
+                "thread": {"thread_id": 12, "subject": "河畔往事", "forum_name": "水手之家", "author": "op"},
+                "page": 1,
+                "page_size": 20,
+                "has_more": False,
+                "posts": [
+                    {"sequence_no": 1, "author": "op", "posted_at": 1700000000, "content": "第一层正文"},
+                    {"sequence_no": 2, "author": "u2", "posted_at": 1700000010, "content": "第二层回复"},
+                ],
+            },
+        )
+    )
+    res_md = runner.invoke(app, ["-f", "markdown", "bbs", "thread", "read", "12"])
+    assert res_md.exit_code == 0, res_md.output
+    assert "# 河畔往事" in res_md.stdout
+    assert "第一层正文" in res_md.stdout
+
+    res_jsonl = runner.invoke(app, ["-f", "jsonl", "bbs", "thread", "read", "12"])
+    assert res_jsonl.exit_code == 0, res_jsonl.output
+    lines = [json.loads(line) for line in res_jsonl.stdout.strip().splitlines()]
+    assert len(lines) == 2
+    assert lines[0]["sequence_no"] == 1

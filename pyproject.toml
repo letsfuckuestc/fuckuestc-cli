@@ -1,0 +1,43 @@
+[build-system]
+requires = ["hatchling>=1.24.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "fuckuestc-cli"
+version = "0.1.2"
+description = "Unified pure-REST CLI for account.fuckuestc.com, fuckuestc.com (wiki), and bbs.fuckuestc.com"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.12"
+dependencies = [
+    "httpx[socks]>=0.28.0",
+    "socksio>=1.0.0",
+    "typer>=0.12.0",
+    "rich>=13.7.0",
+]
+
+[project.urls]
+Homepage = "https://fuckuestc.com"
+Repository = "https://github.com/letsfuckuestc/fuckuestc-cli"
+Issues = "https://github.com/letsfuckuestc/fuckuestc-cli/issues"
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+fuckuestc = "fuckuestc_cli.main:run"
+fu = "fuckuestc_cli.main:run"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/fuckuestc_cli"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
