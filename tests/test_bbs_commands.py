@@ -736,3 +736,454 @@ def test_bbs_forums_timeout_and_thread_stall_and_markdown_table_formats() -> Non
     lines = [json.loads(line) for line in res_jsonl.stdout.strip().splitlines()]
     assert len(lines) == 2
     assert lines[0]["sequence_no"] == 1
+
+
+def test_bbs_search_group_by_thread_exclude_forum_hot_sort_clean_and_help() -> None:
+    # 1. --help documents query syntax and --sort relevance tip
+    res_help = runner.invoke(app, ["bbs", "search", "--help"])
+    assert res_help.exit_code == 0
+    for needle in ("AND", "OR", "-word", "in:title", "forum:", "--sort relevance", "--group-by", "--exclude-forum-id"):
+        assert needle in res_help.stdout
+
+    # 2. Validation errors
+    assert runner.invoke(app, ["bbs", "search", "南星", "--per-thread", "2"]).exit_code == ExitCode.USAGE
+    assert (
+        runner.invoke(app, ["bbs", "search", "南星", "--forum-id", "61", "--exclude-forum-id", "61"]).exit_code
+        == ExitCode.USAGE
+    )
+    assert runner.invoke(app, ["bbs", "search", "南星", "--clean", "--raw"]).exit_code == ExitCode.USAGE
+
+    # 3. --group-by thread + --exclude-forum-id + --sort hot + --clean
+    def handler(req: httpx.Request) -> httpx.Response:
+        assert req.url.path == "/api/search"
+        if req.url.params.get("sort") == "relevance":
+            # Server-side relevance already collapses by thread; verify no 4x overfetch!
+            assert req.url.params["limit"] == "5"
+            return httpx.Response(
+                200,
+                json={
+                    "query": "李乐民",
+                    "has_more": False,
+                    "results": [
+                        {
+                            "thread_id": 1906725,
+                            "sequence_no": 1,
+                            "subject": "原来李乐民院士1980年代都在发trans了",
+                            "author": "op",
+                            "forum_id": 25,
+                            "forum_name": "水手之家",
+                            "posted_at": 1608607942,
+                            "excerpt": "李乐民院士事迹",
+                            "match_count": 9,
+                            "title_matched": True,
+                        }
+                    ],
+                },
+            )
+
+        assert req.url.params["sort"] == "hot"
+        return httpx.Response(
+            200,
+            json={
+                "query": "李乐民",
+                "has_more": False,
+                "results": [
+                    # Water reply from hot thread 1906725 (appears first chronologically, no keyword in body)
+                    {
+                        "thread_id": 1906725,
+                        "sequence_no": 8,
+                        "subject": "原来李乐民院士1980年代都在发trans了",
+                        "author": "water1",
+                        "forum_id": 25,
+                        "forum_name": "水手之家",
+                        "posted_at": 1608609000,
+                        "excerpt": "[quote][size=2][url=forum.php?pid=1][color=#999]op[/color][/url][/size]\r\n原帖[/quote]\r\n致敬",
+                        "title_matched": True,
+                    },
+                    # Excluded noisy forum 61
+                    {
+                        "thread_id": 88888,
+                        "sequence_no": 1,
+                        "subject": "转课帖",
+                        "author": "seller",
+                        "forum_id": 61,
+                        "forum_name": "二手专区",
+                        "posted_at": 1608608500,
+                        "excerpt": "二手转卖",
+                        "title_matched": False,
+                    },
+                    # Substantive body hit in thread 1906725
+                    {
+                        "thread_id": 1906725,
+                        "sequence_no": 3,
+                        "subject": "原来李乐民院士1980年代都在发trans了",
+                        "author": "student",
+                        "forum_id": 25,
+                        "forum_name": "水手之家",
+                        "posted_at": 1608608200,
+                        "excerpt": "李乐民老师当年讲通信原理非常清楚&nbsp;佩服",
+                        "title_matched": True,
+                    },
+                    # OP #1 of thread 1906725
+                    {
+                        "thread_id": 1906725,
+                        "sequence_no": 1,
+                        "subject": "原来李乐民院士1980年代都在发trans了",
+                        "author": "op",
+                        "forum_id": 25,
+                        "forum_name": "水手之家",
+                        "posted_at": 1608607942,
+                        "excerpt": "翻论文发现李乐民院士1980年代就发IEEE Trans了",
+                        "title_matched": True,
+                    },
+                    # Second unique thread
+                    {
+                        "thread_id": 2000001,
+                        "sequence_no": 2,
+                        "subject": "通信学院老教授回忆",
+                        "author": "alumni",
+                        "forum_id": 25,
+                        "forum_name": "水手之家",
+                        "posted_at": 1608607000,
+                        "excerpt": "提到李乐民院士和早期科研",
+                        "title_matched": False,
+                    },
+                ],
+            },
+        )
+
+    _install_mock(handler)
+
+    res = runner.invoke(
+        app,
+        [
+            "bbs",
+            "search",
+            "李乐民",
+            "--sort",
+            "hot",
+            "--group-by",
+            "thread",
+            "--exclude-forum-id",
+            "61,55",
+            "--clean",
+            "--json",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    data = json.loads(res.stdout)
+    assert data["grouped_by"] == "thread"
+    assert data["unique_threads"] == 2
+    assert data["excluded_forum_ids"] == [61, 55]
+    assert data["filtered_out_count"] == 1
+    assert data["total"] == 2
+    assert [r["thread_id"] for r in data["results"]] == [1906725, 2000001]
+    # Preferred #1 OP (body match + title_matched OP) over water reply #8!
+    assert data["results"][0]["sequence_no"] == 1
+    assert data["results"][0]["thread_hit_count"] == 3
+    assert data["results"][0]["posted_at_iso"] == "2020-12-22T11:32:22+08:00"
+
+    # `--per-thread 2` keeps top 2 substantive hits (#1 OP and #3 body match) instead of water reply #8
+    res2 = runner.invoke(
+        app,
+        [
+            "bbs",
+            "search",
+            "李乐民",
+            "--sort",
+            "hot",
+            "--group-by",
+            "thread",
+            "--per-thread",
+            "2",
+            "--exclude-forum-id",
+            "61",
+            "--clean",
+            "--json",
+        ],
+    )
+    assert res2.exit_code == 0, res2.output
+    data2 = json.loads(res2.stdout)
+    t1_seqs = [r["sequence_no"] for r in data2["results"] if r["thread_id"] == 1906725]
+    assert t1_seqs == [1, 3]
+    assert "&nbsp;" not in data2["results"][1]["excerpt"]
+
+    # `--sort relevance --group-by thread` uses exact limit without 4x overfetch
+    res_rel = runner.invoke(
+        app,
+        ["bbs", "search", "李乐民", "--sort", "relevance", "--group-by", "thread", "--limit", "5", "--json"],
+    )
+    assert res_rel.exit_code == 0, res_rel.output
+    rel_data = json.loads(res_rel.stdout)
+    assert rel_data["results"][0]["thread_hit_count"] == 9
+
+    # Markdown output cleans BBCode and formats timestamp
+    res_md = runner.invoke(
+        app,
+        ["bbs", "search", "李乐民", "--sort", "hot", "--exclude-forum-id", "61", "-f", "markdown"],
+    )
+    assert res_md.exit_code == 0, res_md.output
+    assert "2020-12-22 11:32" in res_md.stdout
+    assert "[quote]" not in res_md.stdout
+    assert "forum.php?" not in res_md.stdout
+
+
+def test_bbs_thread_read_bbcode_cleaning_stderr_separation_and_attachments() -> None:
+    raw_bbcode = (
+        "[quote][size=2][url=forum.php?mod=redirect&goto=findpost&pid=11][color=#999]op 发表于 2020-12-22 11:32[/color][/url][/size]\r\n"
+        "原话&nbsp;内容[/quote]\r\n新回复 [attach]2379966[/attach] ![](i:2677669)"
+    )
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/threads/1832721":
+            return httpx.Response(
+                200,
+                json={
+                    "thread": {
+                        "thread_id": 1832721,
+                        "subject": "测试老帖",
+                        "forum_name": "水手之家",
+                        "author": "op",
+                        "created_at": 1608607942,
+                    },
+                    "page": 1,
+                    "page_size": 20,
+                    "has_more": True,
+                    "complete": False,
+                    "next_offset": 2,
+                    "posts": [
+                        {
+                            "source_post_id": "p1",
+                            "sequence_no": 1,
+                            "author": "op",
+                            "posted_at": 1608607942,
+                            "content": "主楼正文 ![](i:2677669)",
+                        },
+                        {
+                            "source_post_id": "p2",
+                            "sequence_no": 2,
+                            "author": "helaso",
+                            "posted_at": 1608608000,
+                            "content": raw_bbcode,
+                        },
+                    ],
+                },
+            )
+        if req.url.path == "/api/thread/1832721/media":
+            return httpx.Response(
+                200,
+                json={
+                    "thread_id": 1832721,
+                    "total_images": 1,
+                    "has_more": False,
+                    "next_cursor": None,
+                    "items": [
+                        {
+                            "attachment_id": 2677669,
+                            "alt": "poster.png",
+                            "orig_url": "https://cdn.example.com/poster.png",
+                            "preview_url": "https://cdn.example.com/poster-sm.webp",
+                            "orig_label": "1.2 MiB",
+                            "source_post_id": "p1",
+                            "sequence_no": 1,
+                            "author": "op",
+                        }
+                    ],
+                },
+            )
+        if req.url.path == "/api/attachment/2379966":
+            return httpx.Response(
+                200,
+                json={
+                    "attachment_id": 2379966,
+                    "filename": "report.pdf",
+                    "content_type": "application/pdf",
+                    "url": "https://cdn.example.com/report.pdf",
+                    "byte_count": 4096,
+                },
+            )
+        raise AssertionError(f"Unexpected request: {req.method} {req.url}")
+
+    _install_mock(handler)
+
+    # 1. Markdown cleans BBCode, formats timestamps, and NEVER pollutes stdout with `[fu]` hints!
+    res_md = runner.invoke(app, ["bbs", "thread", "read", "1832721", "--page", "1", "-f", "markdown"])
+    assert res_md.exit_code == 0, res_md.output
+    assert "## #2 helaso (2020-12-22 11:33)" in res_md.stdout
+    assert "1608607942" not in res_md.stdout
+    assert "[quote]" not in res_md.stdout
+    assert "&nbsp;" not in res_md.stdout
+    assert "> op 发表于 2020-12-22 11:32" in res_md.stdout
+    assert "[fu]" not in res_md.stdout
+    assert "[fu] 当前仅显示第 1 页" in (getattr(res_md, "stderr", "") or "")
+
+    # 2. Plain format also cleans BBCode and formats timestamps cleanly
+    res_plain = runner.invoke(app, ["bbs", "thread", "read", "1832721", "--page", "1", "-f", "plain"])
+    assert res_plain.exit_code == 0, res_plain.output
+    assert "#2 helaso (2020-12-22 11:33)" in res_plain.stdout
+    assert "[quote]" not in res_plain.stdout
+    assert "[fu]" not in res_plain.stdout
+
+    # 3. `--raw -f markdown` preserves raw BBCode while still formatting timestamps
+    res_raw = runner.invoke(app, ["bbs", "thread", "read", "1832721", "--page", "1", "--raw", "-f", "markdown"])
+    assert res_raw.exit_code == 0
+    assert "[quote][size=2]" in res_raw.stdout
+
+    # 4. Default `--json` keeps raw content, adds `posted_at_iso` and zero-cost `attachment_ids`
+    res_json = runner.invoke(app, ["bbs", "thread", "read", "1832721", "--json"])
+    assert res_json.exit_code == 0, res_json.output
+    j = json.loads(res_json.stdout)
+    assert j["thread"]["created_at_iso"] == "2020-12-22T11:32:22+08:00"
+    assert j["posts"][1]["content"] == raw_bbcode
+    assert j["posts"][1]["posted_at_iso"] == "2020-12-22T11:33:20+08:00"
+    assert j["posts"][1]["attachment_ids"] == [2379966, 2677669]
+    assert j["attachment_ids"] == [2677669, 2379966]
+
+    # 5. `--clean --with-attachments --json` cleans content and hydrates both image & non-image attachments
+    res_att = runner.invoke(app, ["bbs", "thread", "read", "1832721", "--clean", "--with-attachments", "--json"])
+    assert res_att.exit_code == 0, res_att.output
+    ja = json.loads(res_att.stdout)
+    assert "[quote]" not in ja["posts"][1]["content"]
+    assert "[report.pdf](https://cdn.example.com/report.pdf)" in ja["posts"][1]["content"]
+    assert "![poster.png](https://cdn.example.com/poster.png)" in ja["posts"][0]["content"]
+    assert len(ja["attachments"]) == 2
+    assert {a["filename"] for a in ja["attachments"]} == {"poster.png", "report.pdf"}
+
+    # 6. `fu bbs thread media <tid>` directly lists thread media
+    res_media = runner.invoke(app, ["bbs", "thread", "media", "1832721", "--json"])
+    assert res_media.exit_code == 0, res_media.output
+    assert json.loads(res_media.stdout)["items"][0]["alt"] == "poster.png"
+
+
+def test_bbs_thread_read_floors_deleted_seek_only_op_and_match() -> None:
+    # Simulate a thread where floors #5..#14 were deleted (10 deleted floors),
+    # so sequence_no 125..135 actually sit at offsets 114..124!
+    all_posts = [
+        {
+            "source_post_id": f"p{seq}",
+            "sequence_no": seq,
+            "author": "op_user" if seq in (1, 130) else f"u{seq}",
+            "author_id": 100 if seq in (1, 130) else 200 + seq,
+            "posted_at": 1608600000 + seq * 60,
+            "content": (
+                "主楼开篇介绍"
+                if seq == 1
+                else (f"第 {seq} 楼提到[b]南[/b]星辅导员" if seq == 130 else f"普通回复 #{seq}")
+            ),
+        }
+        for seq in list(range(1, 5)) + list(range(15, 160))
+    ]
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        assert req.url.path == "/api/threads/2336993"
+        assert req.url.params.get("full") == "1"
+        off = int(req.url.params["offset"])
+        lim = int(req.url.params["limit"])
+        batch = all_posts[off : off + lim]
+        next_off = off + len(batch)
+        has_more = next_off < len(all_posts)
+        return httpx.Response(
+            200,
+            json={
+                "thread": {
+                    "thread_id": 2336993,
+                    "subject": "超长主题",
+                    "author": "op_user",
+                    "author_id": 100,
+                },
+                "offset": off,
+                "limit": lim,
+                "post_count": len(all_posts),
+                "returned_post_count": len(batch),
+                "complete": not has_more,
+                "has_more": has_more,
+                "next_offset": next_off if has_more else None,
+                "posts": batch,
+            },
+        )
+
+    seen = _install_mock(handler)
+
+    # 1. `--floors 1,128-132`: seeks past 10 deleted floors in just 3 small requests (not whole thread!)
+    res_fl = runner.invoke(app, ["bbs", "thread", "read", "2336993", "--floors", "1,128-132", "--json"])
+    assert res_fl.exit_code == 0, res_fl.output
+    d_fl = json.loads(res_fl.stdout)
+    assert [p["sequence_no"] for p in d_fl["posts"]] == [1, 128, 129, 130, 131, 132]
+    assert len(seen) <= 4
+
+    # 2. `--only-op` scans efficiently in 1 request (limit=500) and returns OP floors #1 and #130
+    before = len(seen)
+    res_op = runner.invoke(app, ["bbs", "thread", "read", "2336993", "--only-op", "--json"])
+    assert res_op.exit_code == 0, res_op.output
+    assert len(seen) - before == 1
+    assert [p["sequence_no"] for p in json.loads(res_op.stdout)["posts"]] == [1, 130]
+
+    # 3. `--match 南星 --include-op` matches across BBCode tags `[b]南[/b]星` and includes #1 OP
+    res_m = runner.invoke(app, ["bbs", "thread", "read", "2336993", "--match", "南星", "--include-op", "--json"])
+    assert res_m.exit_code == 0, res_m.output
+    assert [p["sequence_no"] for p in json.loads(res_m.stdout)["posts"]] == [1, 130]
+
+    # 4. Combining `--floors` with `--excerpt` raises ExitCode.USAGE
+    assert runner.invoke(app, ["bbs", "thread", "read", "2336993", "--floors", "1", "--excerpt"]).exit_code == ExitCode.USAGE
+
+
+def test_bbs_thread_read_batch_positional_tids_file_stdin_and_partial_errors(tmp_path: Path) -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/threads/101":
+            return httpx.Response(
+                200,
+                json={
+                    "thread": {"thread_id": 101, "subject": "帖一", "author": "a1", "forum_name": "水手之家"},
+                    "complete": True,
+                    "has_more": False,
+                    "posts": [{"sequence_no": 1, "author": "a1", "posted_at": 1608607942, "content": "内容一"}],
+                },
+            )
+        if req.url.path == "/api/threads/102":
+            return httpx.Response(404, json={"error": "not_found", "message": "Thread 102 is not archived"})
+        if req.url.path == "/api/threads/103":
+            return httpx.Response(
+                200,
+                json={
+                    "thread": {"thread_id": 103, "subject": "帖三", "author": "a3", "forum_name": "程序员之家"},
+                    "complete": True,
+                    "has_more": False,
+                    "posts": [{"sequence_no": 1, "author": "a3", "posted_at": 1608608000, "content": "内容三"}],
+                },
+            )
+        raise AssertionError(f"Unexpected request: {req.url}")
+
+    _install_mock(handler)
+
+    # 1. Positional multi-tid all succeeding preserves exact input order
+    r_ok = runner.invoke(app, ["bbs", "thread", "read", "103", "101", "103", "--concurrency", "2", "--json"])
+    assert r_ok.exit_code == 0, r_ok.output
+    batch_ok = json.loads(r_ok.stdout)
+    assert batch_ok["count"] == 2
+    assert batch_ok["succeeded"] == 2
+    assert batch_ok["failed"] == 0
+    assert [t["thread"]["thread_id"] for t in batch_ok["threads"]] == [103, 101]
+
+    # 2. Batch markdown joins threads with --- separator
+    r_md = runner.invoke(app, ["bbs", "thread", "read", "101", "103", "-f", "markdown"])
+    assert r_md.exit_code == 0, r_md.output
+    assert "# 帖一" in r_md.stdout and "# 帖三" in r_md.stdout and "\n---\n" in r_md.stdout
+
+    # 3. `--tids-file` with comments + commas + partial 404 returns valid JSON batch and ExitCode.INCOMPLETE (8)
+    tids_path = tmp_path / "tids.txt"
+    tids_path.write_text("# 调研清单\n101, 102\n103\n", encoding="utf-8")
+    r_part = runner.invoke(app, ["bbs", "thread", "read", "--tids-file", str(tids_path), "--json"])
+    assert r_part.exit_code == ExitCode.INCOMPLETE
+    batch_part = json.loads(r_part.stdout)
+    assert batch_part["count"] == 3
+    assert batch_part["succeeded"] == 2
+    assert batch_part["failed"] == 1
+    assert [t["thread"]["thread_id"] for t in batch_part["threads"]] == [101, 103]
+    assert batch_part["errors"][0]["thread_id"] == 102
+    assert batch_part["errors"][0]["exit_code"] == int(ExitCode.NOT_FOUND)
+
+    # 4. `--tids-file -` reads thread IDs from stdin (e.g. piped from `fu bbs search -f plain`)
+    r_stdin = runner.invoke(app, ["bbs", "thread", "read", "--tids-file", "-", "--json"], input="101\n103\n")
+    assert r_stdin.exit_code == 0, r_stdin.output
+    assert [t["thread"]["thread_id"] for t in json.loads(r_stdin.stdout)["threads"]] == [101, 103]
+
