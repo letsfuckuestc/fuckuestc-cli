@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 import inspect
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import time
 from typing import Any
@@ -14,6 +16,14 @@ from typing import Any
 import httpx
 import typer
 
+from ..bbcode import (
+    bbcode_to_markdown,
+    bbcode_to_plain,
+    enrich_timestamp_iso,
+    extract_attachment_ids,
+    extract_attachment_refs,
+    format_bbs_timestamp,
+)
 from ..context import CliContext, get_context
 from ..errors import CliError, ExitCode
 
@@ -69,7 +79,9 @@ app.add_typer(progress_app, name="progress")
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _MAX_REDIRECT_HOPS = 5
 _VALID_SCOPES = frozenset({"all", "title", "body", "author", "forum"})
-_VALID_SEARCH_SORTS = frozenset({"newest", "oldest", "relevance"})
+_VALID_SEARCH_SORTS = frozenset({"newest", "oldest", "relevance", "hot"})
+_VALID_SEARCH_GROUP_BY = frozenset({"none", "thread"})
+_SEARCH_GROUP_MAX_PAGES = 5
 _VALID_DISCOVERY_SORTS = frozenset({"latest", "created", "hot"})
 _VALID_LATEST_SORTS = frozenset({"latest", "created"})
 _VALID_HOT_WINDOWS = frozenset({"now", "7d", "30d", "all"})
@@ -99,6 +111,7 @@ def _emit_collection(
     title: str | None = None,
     plain_field: str | None = None,
     markdown_text: str | None = None,
+    plain_text: str | None = None,
 ) -> None:
     eff = getattr(cli_ctx, "effective_format", cli_ctx.format)
     if eff == "json" or (cli_ctx.is_json and eff != "jsonl"):
@@ -108,6 +121,7 @@ def _emit_collection(
             title=title,
             plain_field=plain_field,
             markdown_text=markdown_text,
+            plain_text=plain_text,
         )
     elif eff == "markdown" and markdown_text is not None:
         cli_ctx.emit(
@@ -116,6 +130,16 @@ def _emit_collection(
             title=title,
             plain_field=plain_field,
             markdown_text=markdown_text,
+            plain_text=plain_text,
+        )
+    elif eff == "plain" and plain_text is not None and not cli_ctx.quiet:
+        cli_ctx.emit(
+            payload,
+            columns=columns,
+            title=title,
+            plain_field=plain_field,
+            markdown_text=markdown_text,
+            plain_text=plain_text,
         )
     else:
         cli_ctx.emit(
@@ -124,6 +148,7 @@ def _emit_collection(
             title=title,
             plain_field=plain_field,
             markdown_text=markdown_text,
+            plain_text=plain_text,
         )
 
 
@@ -317,6 +342,211 @@ def _split_csv(raw: str | None) -> list[str]:
     return [part.strip() for part in raw.split(",") if part.strip()]
 
 
+def _parse_positive_int_list(raw_values: Sequence[str] | None, *, option_name: str) -> list[int]:
+    if not raw_values:
+        return []
+    out: list[int] = []
+    seen: set[int] = set()
+    for raw in raw_values:
+        for tok in _split_csv(raw):
+            try:
+                val = int(tok)
+            except ValueError as exc:
+                raise CliError(f"Invalid integer '{tok}' in {option_name}.", ExitCode.USAGE) from exc
+            if val <= 0:
+                raise CliError(f"{option_name} values must be positive integers (got '{tok}').", ExitCode.USAGE)
+            if val not in seen:
+                seen.add(val)
+                out.append(val)
+    return out
+
+
+_SEARCH_OPERATOR_PREFIXES = (
+    "author:",
+    "in:",
+    "forum:",
+    "board:",
+    "topic:",
+    "tid:",
+    "after:",
+    "before:",
+    "has:",
+    "with:",
+)
+
+
+def _extract_positive_search_terms(raw_query: str) -> list[str]:
+    """Extract positive keyword terms from a search query string for representative ranking."""
+    text = (raw_query or "").strip()
+    if not text:
+        return []
+    tokens: list[tuple[str, bool]] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        while pos < n and text[pos].isspace():
+            pos += 1
+        if pos >= n:
+            break
+        if text[pos] == '"':
+            pos += 1
+            parts: list[str] = []
+            while pos < n:
+                if text[pos] == '"':
+                    if pos + 1 < n and text[pos + 1] == '"':
+                        parts.append('"')
+                        pos += 2
+                    else:
+                        pos += 1
+                        break
+                else:
+                    parts.append(text[pos])
+                    pos += 1
+            phrase = "".join(parts).strip()
+            if phrase:
+                tokens.append((phrase, True))
+            continue
+        start = pos
+        while pos < n and not text[pos].isspace():
+            if text[pos] == '"' and (text[start:pos] in ("-", "@") or text[start:pos].endswith(":")):
+                pos += 1
+                while pos < n:
+                    if text[pos] == '"':
+                        if pos + 1 < n and text[pos + 1] == '"':
+                            pos += 2
+                        else:
+                            pos += 1
+                            break
+                    else:
+                        pos += 1
+                break
+            pos += 1
+        word = text[start:pos].strip()
+        if word:
+            tokens.append((word, False))
+
+    terms: list[str] = []
+    seen: set[str] = set()
+    idx = 0
+    while idx < len(tokens):
+        tok, is_quoted = tokens[idx]
+        if is_quoted:
+            low = tok.lower()
+            if low not in seen:
+                seen.add(low)
+                terms.append(low)
+            idx += 1
+            continue
+        if tok == "NOT":
+            idx += 2
+            continue
+        if tok == "OR":
+            idx += 1
+            continue
+        low = tok.lower()
+        if tok.startswith(("-", "@")) or low.startswith(_SEARCH_OPERATOR_PREFIXES):
+            idx += 1
+            continue
+        if low not in seen:
+            seen.add(low)
+            terms.append(low)
+        idx += 1
+    return terms
+
+
+def _search_item_body_matches_terms(item: dict[str, Any], positive_terms: Sequence[str]) -> bool:
+    if not positive_terms:
+        return False
+    excerpt = str(item.get("excerpt") or "")
+    if not excerpt:
+        return False
+    plain_excerpt = bbcode_to_plain(excerpt).lower()
+    raw_lower = excerpt.lower()
+    return any((t in plain_excerpt or t in raw_lower) for t in positive_terms)
+
+
+def _select_grouped_thread_hits(
+    thread_order: Sequence[int],
+    groups: dict[int, list[dict[str, Any]]],
+    *,
+    per_thread: int,
+    positive_terms: Sequence[str],
+    limit: int | None,
+) -> tuple[list[dict[str, Any]], int, bool]:
+    """Select top representative posts per thread, preferring body matches and OP over water replies."""
+    selected_tids = list(thread_order[:limit]) if limit is not None else list(thread_order)
+    truncated_threads = limit is not None and len(thread_order) > limit
+    out: list[dict[str, Any]] = []
+    for tid in selected_tids:
+        items = groups[tid]
+        hit_count = max(
+            len(items),
+            max((int(it.get("match_count") or 1) for it in items), default=1),
+        )
+        ranked = sorted(
+            enumerate(items),
+            key=lambda pair: (
+                0 if _search_item_body_matches_terms(pair[1], positive_terms) else 1,
+                0 if (bool(pair[1].get("title_matched")) and pair[1].get("sequence_no") == 1) else 1,
+                0 if pair[1].get("sequence_no") == 1 else 1,
+                pair[0],
+            ),
+        )
+        for _orig_idx, chosen in ranked[:per_thread]:
+            copy_item = dict(chosen)
+            copy_item["thread_hit_count"] = hit_count
+            out.append(copy_item)
+    return out, len(selected_tids), truncated_threads
+
+
+def _enrich_search_result_item(item: dict[str, Any], *, clean: bool) -> dict[str, Any]:
+    out = enrich_timestamp_iso(item, ("posted_at",))
+    if clean and "excerpt" in out and out["excerpt"] is not None:
+        out["excerpt"] = bbcode_to_plain(out["excerpt"])
+    return out
+
+
+def _render_search_markdown(
+    results: Sequence[dict[str, Any]],
+    *,
+    query: str = "",
+    raw: bool = False,
+    grouped: bool = False,
+) -> str:
+    heading = f"# BBS Search Results: {query}" if query else "# BBS Search Results"
+    lines = [f"{heading} ({len(results)})", ""]
+    if not results:
+        lines.append("_No matching posts or threads._")
+        return "\n".join(lines) + "\n"
+    for idx, item in enumerate(results, start=1):
+        tid = item.get("thread_id", "")
+        seq = item.get("sequence_no")
+        subject = str(item.get("subject") or f"Thread #{tid}").strip()
+        floor_part = f"#{seq}" if seq is not None else ""
+        loc = f"tid={tid}, {floor_part}" if floor_part else f"tid={tid}"
+        lines.append(f"## {idx}. {subject} (`{loc}`)")
+        meta: list[str] = []
+        if item.get("forum_name"):
+            meta.append(f"Forum: {item['forum_name']}")
+        if item.get("author"):
+            meta.append(f"Author: {item['author']}")
+        ts_str = format_bbs_timestamp(item.get("posted_at"))
+        if ts_str:
+            meta.append(ts_str)
+        hit_cnt = item.get("thread_hit_count") if grouped else item.get("match_count")
+        if hit_cnt is not None and int(hit_cnt) > 1:
+            meta.append(f"Hits: {hit_cnt}")
+        if meta:
+            lines.append(" · ".join(meta))
+        excerpt_raw = str(item.get("excerpt") or "")
+        excerpt_text = excerpt_raw if raw else bbcode_to_markdown(excerpt_raw)
+        if excerpt_text.strip():
+            lines.append("")
+            lines.append(excerpt_text.strip())
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
 def _render_thread_markdown(thread: dict[str, Any], posts: Sequence[dict[str, Any]]) -> str:
     subject = str(thread.get("subject") or f"Thread #{thread.get('thread_id', '')}")
     forum_name = str(thread.get("forum_name") or "")
@@ -499,17 +729,61 @@ def bbs_search(
     author: str | None = typer.Option(None, "--author", help="Exact author username filter."),
     author_id: int | None = typer.Option(None, "--author-id", min=1, help="Exact author UID filter."),
     forum_id: int | None = typer.Option(None, "--forum-id", min=1, help="Exact forum ID filter."),
+    exclude_forum_id: list[str] | None = typer.Option(
+        None,
+        "--exclude-forum-id",
+        help="Exclude forum ID(s), comma-separated or repeatable (e.g. 61,55).",
+    ),
     thread_id: int | None = typer.Option(None, "--thread-id", min=1, help="Exact thread ID filter."),
-    after: str | None = typer.Option(None, "--after", help="Start date inclusive (YYYY-MM-DD)."),
-    before: str | None = typer.Option(None, "--before", help="End date inclusive (YYYY-MM-DD)."),
+    after: str | None = typer.Option(None, "--after", help="Start date inclusive (YYYY-MM-DD or relative days like 7d)."),
+    before: str | None = typer.Option(None, "--before", help="End date inclusive (YYYY-MM-DD or relative days like 30d)."),
     has_images: bool = typer.Option(False, "--has-images", help="Only return posts/threads with images."),
     has_attachments: bool = typer.Option(False, "--has-attachments", help="Only return posts/threads with attachments."),
-    sort: str = typer.Option("newest", "--sort", help="Sort order: newest, oldest, or relevance."),
-    limit: int = typer.Option(20, "--limit", min=1, max=100, help="Results per page."),
+    sort: str = typer.Option(
+        "newest",
+        "--sort",
+        help="Sort order: newest, oldest, relevance (server-side thread dedup), or hot.",
+    ),
+    group_by: str = typer.Option(
+        "none",
+        "--group-by",
+        help="Result grouping: none (raw post rows) or thread (deduplicate by thread_id).",
+    ),
+    per_thread: int = typer.Option(
+        1,
+        "--per-thread",
+        min=1,
+        max=5,
+        help="Max representative hits per thread when --group-by thread is set.",
+    ),
+    clean: bool = typer.Option(
+        False,
+        "--clean",
+        help="Clean Discuz BBCode in JSON/JSONL excerpt output (replaces raw BBCode).",
+    ),
+    raw: bool = typer.Option(
+        False,
+        "--raw",
+        help="Keep raw uncleaned BBCode in markdown/table output.",
+    ),
+    limit: int = typer.Option(20, "--limit", min=1, max=100, help="Results (or unique threads when grouped) per page."),
     offset: int = typer.Option(0, "--offset", min=0, help="Initial result offset."),
     all_pages: bool = typer.Option(False, "--all", help="Fetch all matching pages via offset pagination."),
 ) -> None:
-    """Search archived posts/threads via GET /api/search."""
+    """Search archived posts/threads via GET /api/search.
+
+    \b
+    Query syntax (parsed server-side):
+      A B              AND (both terms must match)
+      A OR B           OR (uppercase OR between positive terms)
+      "exact phrase"   Exact phrase match
+      -word / NOT word Exclude term (also supports -"phrase")
+      Inline filters:  @author, author:name, in:title|body|forum|seen|bookmarks,
+                       forum:<fid>, topic:<tid>, after:YYYY-MM-DD|7d,
+                       before:YYYY-MM-DD|30d, has:images, has:attachments
+
+    Tip: Use --sort relevance for server-side per-thread deduplication (1 hit/thread + match_count), or combine --sort newest/oldest/hot with --group-by thread.
+    """
     cli_ctx = get_context(ctx)
     norm_scope = scope.strip().lower()
     if norm_scope not in _VALID_SCOPES:
@@ -520,9 +794,31 @@ def bbs_search(
     norm_sort = sort.strip().lower()
     if norm_sort not in _VALID_SEARCH_SORTS:
         raise CliError(
-            f"Invalid --sort '{sort}'. Must be one of: newest, oldest, relevance.",
+            f"Invalid --sort '{sort}'. Must be one of: newest, oldest, relevance, hot.",
             ExitCode.USAGE,
         )
+    norm_group_by = group_by.strip().lower()
+    if norm_group_by not in _VALID_SEARCH_GROUP_BY:
+        raise CliError(
+            f"Invalid --group-by '{group_by}'. Must be one of: none, thread.",
+            ExitCode.USAGE,
+        )
+    if per_thread > 1 and norm_group_by != "thread":
+        raise CliError(
+            "--per-thread requires --group-by thread.",
+            ExitCode.USAGE,
+        )
+    if clean and raw:
+        raise CliError("Cannot specify both --clean and --raw.", ExitCode.USAGE)
+
+    excluded_fids_list = _parse_positive_int_list(exclude_forum_id, option_name="--exclude-forum-id")
+    excluded_fids = frozenset(excluded_fids_list)
+    if forum_id is not None and forum_id in excluded_fids:
+        raise CliError(
+            f"Forum ID {forum_id} cannot be both included (--forum-id) and excluded (--exclude-forum-id).",
+            ExitCode.USAGE,
+        )
+
     clean_query = (query or "").strip()
     has_filter = bool(
         clean_query
@@ -542,11 +838,11 @@ def bbs_search(
             ExitCode.USAGE,
         )
 
-    def _build_params(cur_offset: int) -> dict[str, Any]:
+    def _build_params(cur_offset: int, req_limit: int) -> dict[str, Any]:
         p: dict[str, Any] = {
             "scope": norm_scope,
             "sort": norm_sort,
-            "limit": limit,
+            "limit": req_limit,
             "offset": cur_offset,
         }
         if clean_query:
@@ -569,66 +865,205 @@ def bbs_search(
             p["has_attachments"] = "1"
         return p
 
-    first_page = cli_ctx.request_json("bbs", "GET", "/api/search", params=_build_params(offset))
-    _check_not_incomplete(first_page, context_label="Search")
+    grouped = norm_group_by == "thread"
+    needs_client_transform = grouped or bool(excluded_fids)
+    server_already_collapsed = (
+        grouped
+        and norm_sort == "relevance"
+        and bool(clean_query)
+        and per_thread == 1
+        and not excluded_fids
+    )
 
-    if not all_pages or not isinstance(first_page, dict):
-        results = first_page.get("results", []) if isinstance(first_page, dict) else []
-        _emit_collection(
-            cli_ctx,
-            first_page,
-            results,
-            columns=(
-                ("thread_id", "Thread ID"),
-                ("sequence_no", "Floor"),
-                ("subject", "Subject"),
-                ("author", "Author"),
-                ("forum_name", "Forum"),
-                ("posted_at", "Posted At"),
-            ),
-            title="BBS Search Results",
-            plain_field="thread_id",
+    columns: tuple[tuple[str, str], ...] = (
+        (
+            ("thread_id", "Thread ID"),
+            ("sequence_no", "Floor"),
+            ("thread_hit_count", "Hits"),
+            ("subject", "Subject"),
+            ("author", "Author"),
+            ("forum_name", "Forum"),
+            ("posted_at", "Posted At"),
         )
-        return
-
-    all_results: list[dict[str, Any]] = list(first_page.get("results") or [])
-    last_page = first_page
-    cur_offset = offset + len(all_results)
-
-    while last_page.get("has_more") and (last_page.get("results") or []):
-        next_page = cli_ctx.request_json("bbs", "GET", "/api/search", params=_build_params(cur_offset))
-        _check_not_incomplete(next_page, context_label="Search")
-        if not isinstance(next_page, dict):
-            break
-        batch = list(next_page.get("results") or [])
-        if not batch:
-            break
-        all_results.extend(batch)
-        cur_offset += len(batch)
-        last_page = next_page
-
-    merged = {
-        **last_page,
-        "offset": offset,
-        "limit": limit,
-        "has_more": False,
-        "results": all_results,
-    }
-    _emit_collection(
-        cli_ctx,
-        merged,
-        all_results,
-        columns=(
+        if grouped
+        else (
             ("thread_id", "Thread ID"),
             ("sequence_no", "Floor"),
             ("subject", "Subject"),
             ("author", "Author"),
             ("forum_name", "Forum"),
             ("posted_at", "Posted At"),
-        ),
-        title="BBS Search Results",
-        plain_field="thread_id",
+        )
     )
+
+    def _emit_search_payload(payload_obj: Any, raw_rows: list[dict[str, Any]]) -> None:
+        enriched_rows = [_enrich_search_result_item(r, clean=clean) for r in raw_rows]
+        if isinstance(payload_obj, dict):
+            final_payload: Any = {**payload_obj, "results": enriched_rows, "returned_count": len(enriched_rows)}
+        else:
+            final_payload = payload_obj
+        md_text = _render_search_markdown(enriched_rows, query=clean_query, raw=raw, grouped=grouped)
+        table_rows = [
+            {
+                **row,
+                "posted_at": format_bbs_timestamp(row.get("posted_at")),
+            }
+            for row in enriched_rows
+        ]
+        eff = getattr(cli_ctx, "effective_format", cli_ctx.format)
+        emit_rows = enriched_rows if eff in ("json", "jsonl", "plain") else table_rows
+        _emit_collection(
+            cli_ctx,
+            final_payload,
+            emit_rows,
+            columns=columns,
+            title="BBS Search Results",
+            plain_field="thread_id",
+            markdown_text=md_text,
+        )
+
+    if not needs_client_transform:
+        first_page = cli_ctx.request_json("bbs", "GET", "/api/search", params=_build_params(offset, limit))
+        _check_not_incomplete(first_page, context_label="Search")
+
+        if not all_pages or not isinstance(first_page, dict):
+            results = list(first_page.get("results") or []) if isinstance(first_page, dict) else []
+            payload = dict(first_page) if isinstance(first_page, dict) else first_page
+            if isinstance(payload, dict) and not payload.get("has_more"):
+                payload["total"] = offset + len(results)
+            _emit_search_payload(payload, results)
+            return
+
+        all_results: list[dict[str, Any]] = list(first_page.get("results") or [])
+        last_page = first_page
+        cur_offset = offset + len(all_results)
+
+        while last_page.get("has_more") and (last_page.get("results") or []):
+            next_page = cli_ctx.request_json("bbs", "GET", "/api/search", params=_build_params(cur_offset, limit))
+            _check_not_incomplete(next_page, context_label="Search")
+            if not isinstance(next_page, dict):
+                break
+            batch = list(next_page.get("results") or [])
+            if not batch:
+                break
+            all_results.extend(batch)
+            cur_offset += len(batch)
+            last_page = next_page
+
+        merged = {
+            **last_page,
+            "offset": offset,
+            "limit": limit,
+            "has_more": False,
+            "total": offset + len(all_results),
+            "results": all_results,
+        }
+        _emit_search_payload(merged, all_results)
+        return
+
+    # Client-side grouping (--group-by thread) and/or --exclude-forum-id with bounded over-fetching
+    batch_limit = limit if server_already_collapsed else min(100, max(limit * 4, 50))
+    max_pages = None if all_pages else (1 if server_already_collapsed else _SEARCH_GROUP_MAX_PAGES)
+    positive_terms = _extract_positive_search_terms(clean_query)
+
+    cur_offset = offset
+    pages_fetched = 0
+    total_scanned = 0
+    filtered_out_count = 0
+    backend_has_more = False
+    last_page_obj: dict[str, Any] = {}
+
+    thread_order: list[int] = []
+    thread_groups: dict[int, list[dict[str, Any]]] = {}
+    kept_flat: list[dict[str, Any]] = []
+
+    while True:
+        page_data = cli_ctx.request_json("bbs", "GET", "/api/search", params=_build_params(cur_offset, batch_limit))
+        _check_not_incomplete(page_data, context_label="Search")
+        if not isinstance(page_data, dict):
+            break
+        last_page_obj = page_data
+        batch = list(page_data.get("results") or [])
+        pages_fetched += 1
+        total_scanned += len(batch)
+        cur_offset += len(batch)
+        backend_has_more = bool(page_data.get("has_more")) and bool(batch)
+
+        for item in batch:
+            item_fid = item.get("forum_id")
+            if excluded_fids and isinstance(item_fid, int) and item_fid in excluded_fids:
+                filtered_out_count += 1
+                continue
+            if grouped:
+                raw_tid = item.get("thread_id")
+                tid_key = int(raw_tid) if raw_tid is not None else -total_scanned
+                if tid_key not in thread_groups:
+                    thread_order.append(tid_key)
+                    thread_groups[tid_key] = [item]
+                else:
+                    thread_groups[tid_key].append(item)
+            else:
+                kept_flat.append(item)
+
+        if not backend_has_more:
+            break
+        if not all_pages:
+            if grouped and len(thread_order) >= limit:
+                break
+            if not grouped and len(kept_flat) >= limit:
+                break
+            if max_pages is not None and pages_fetched >= max_pages:
+                break
+
+    scan_capped = bool(
+        backend_has_more
+        and not all_pages
+        and max_pages is not None
+        and pages_fetched >= max_pages
+        and ((grouped and len(thread_order) < limit) or (not grouped and len(kept_flat) < limit))
+    )
+
+    if grouped:
+        final_rows, unique_threads, truncated_local = _select_grouped_thread_hits(
+            thread_order,
+            thread_groups,
+            per_thread=per_thread,
+            positive_terms=positive_terms,
+            limit=None if all_pages else limit,
+        )
+        effective_has_more = backend_has_more or truncated_local
+    else:
+        truncated_local = (not all_pages) and (len(kept_flat) > limit)
+        final_rows = kept_flat if all_pages else kept_flat[:limit]
+        unique_threads = len({r.get("thread_id") for r in final_rows if r.get("thread_id") is not None})
+        effective_has_more = backend_has_more or truncated_local
+
+    merged_payload: dict[str, Any] = {
+        **last_page_obj,
+        "offset": offset,
+        "limit": limit,
+        "has_more": False if all_pages else effective_has_more,
+        "scanned_hits": total_scanned,
+        "results": final_rows,
+    }
+    if grouped:
+        merged_payload["grouped_by"] = "thread"
+        merged_payload["per_thread"] = per_thread
+        merged_payload["unique_threads"] = unique_threads
+        merged_payload["group_scan_capped"] = scan_capped
+    if excluded_fids_list:
+        merged_payload["excluded_forum_ids"] = excluded_fids_list
+        merged_payload["filtered_out_count"] = filtered_out_count
+    if not backend_has_more and not truncated_local and offset == 0:
+        merged_payload["total"] = len(final_rows)
+
+    _emit_search_payload(merged_payload, final_rows)
+    if scan_capped and not cli_ctx.is_json and not cli_ctx.quiet:
+        sys.stderr.write(
+            f"[fu] 已扫描 {total_scanned} 条候选命中并聚合出 {unique_threads} 个主题；"
+            f"如需全量扫描请加 --all，或改用 --sort relevance 在服务端按主题去重。\n"
+        )
+        sys.stderr.flush()
 
 
 @thread_app.command("read")
