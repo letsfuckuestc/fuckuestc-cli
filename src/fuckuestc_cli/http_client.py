@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import threading
 import time
 from typing import Any, Literal
 import urllib.request
@@ -356,6 +357,26 @@ class RestClient:
         self.config_dir = config_dir
         self._transport = transport
         self._sleep_fn = sleep_fn
+        self._pool_lock = threading.Lock()
+        self._refresh_lock = threading.Lock()
+        self._pooled_clients: dict[tuple[bool, int], httpx.Client] = {}
+
+    def close(self) -> None:
+        """Close all pooled HTTP clients and release underlying sockets."""
+        with self._pool_lock:
+            clients = list(self._pooled_clients.values())
+            self._pooled_clients.clear()
+        for client in clients:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+    def __enter__(self) -> RestClient:
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
 
     def _effective_transport(self) -> httpx.BaseTransport | None:
         return self._transport if self._transport is not None else _TEST_TRANSPORT
@@ -387,8 +408,10 @@ class RestClient:
             return kwargs
 
         effective_url = target_url if target_url is not None else self.profile.account_url
+        pool_limits = httpx.Limits(max_connections=16, max_keepalive_connections=12)
         if self.no_proxy or is_no_proxy_env() or is_loopback_url(effective_url):
             kwargs["trust_env"] = False
+            kwargs["limits"] = pool_limits
             return kwargs
 
         if _env_has_bare_socks_scheme():
@@ -396,15 +419,21 @@ class RestClient:
             if list(norm_proxies.keys()) == ["all://"] and norm_proxies["all://"] is not None:
                 kwargs["trust_env"] = True
                 kwargs["proxy"] = norm_proxies["all://"]
+                kwargs["limits"] = pool_limits
                 return kwargs
             kwargs["trust_env"] = False
             kwargs["mounts"] = {
-                pattern: (None if p_url is None else httpx.HTTPTransport(proxy=p_url))
+                pattern: (
+                    None
+                    if p_url is None
+                    else httpx.HTTPTransport(proxy=p_url, limits=pool_limits)
+                )
                 for pattern, p_url in norm_proxies.items()
             }
             return kwargs
 
         kwargs["trust_env"] = True
+        kwargs["limits"] = pool_limits
         return kwargs
 
     def _new_httpx_client(
@@ -414,6 +443,18 @@ class RestClient:
         timeout: float | None = None,
     ) -> httpx.Client:
         return httpx.Client(**self._build_httpx_client_kwargs(target_url, timeout=timeout))
+
+    def _get_pooled_client(self, target_url: str) -> httpx.Client:
+        """Return a thread-safe Keep-Alive pooled httpx.Client keyed by loopback and transport."""
+        transport = self._effective_transport()
+        key = (is_loopback_url(target_url), id(transport) if transport is not None else 0)
+        with self._pool_lock:
+            existing = self._pooled_clients.get(key)
+            if existing is not None and not existing.is_closed:
+                return existing
+            client = self._new_httpx_client(target_url=target_url)
+            self._pooled_clients[key] = client
+            return client
 
     def new_external_http_client(
         self,
@@ -597,99 +638,102 @@ class RestClient:
         norm_path = urlsplit(path).path.lower()
         refresh_failed = False
 
-        with self._new_httpx_client(target_url=url) as client:
-            resp = self._send_with_retries(
-                client,
-                upper_method,
-                url,
-                params=params,
-                json_body=json_body,
-                data=data,
-                files=files,
-                headers=req_headers,
-                allow_retry=allow_retry,
-            )
+        client = self._get_pooled_client(url)
+        resp = self._send_with_retries(
+            client,
+            upper_method,
+            url,
+            params=params,
+            json_body=json_body,
+            data=data,
+            files=files,
+            headers=req_headers,
+            allow_retry=allow_retry,
+        )
 
-            # Single automatic OAuth refresh_token rotation on 401
-            if (
-                resp.status_code == 401
-                and not has_explicit_auth
-                and resolved.can_refresh
-                and resolved.stored is not None
-                and norm_path != "/oauth/token"
-            ):
-                token_url = resolved.stored.token_endpoint or f"{self.profile.account_url.rstrip('/')}/oauth/token"
-                if is_loopback_url(token_url) != is_loopback_url(url):
-                    with self._new_httpx_client(target_url=token_url) as refresh_client:
-                        refreshed = self._try_refresh_token(refresh_client, resolved.stored)
+        # Single automatic OAuth refresh_token rotation on 401 (serialized across threads)
+        if (
+            resp.status_code == 401
+            and not has_explicit_auth
+            and resolved.can_refresh
+            and resolved.stored is not None
+            and norm_path != "/oauth/token"
+        ):
+            new_access_token: str | None = None
+            with self._refresh_lock:
+                latest = resolve_active_token(
+                    self.profile_name,
+                    token_override=token_override,
+                    cli_token=self.cli_token,
+                    config_dir=self.config_dir,
+                )
+                if latest.token and latest.token != resolved.token:
+                    new_access_token = latest.token
                 else:
-                    refreshed = self._try_refresh_token(client, resolved.stored)
-                if refreshed is not None:
-                    _rewind_files(files)
-                    req_headers["Authorization"] = f"Bearer {refreshed.access_token}"
-                    resp = self._send_with_retries(
-                        client,
-                        upper_method,
-                        url,
-                        params=params,
-                        json_body=json_body,
-                        data=data,
-                        files=files,
-                        headers=req_headers,
-                        allow_retry=allow_retry,
+                    stored_to_refresh = latest.stored or resolved.stored
+                    token_url = (
+                        stored_to_refresh.token_endpoint
+                        or f"{self.profile.account_url.rstrip('/')}/oauth/token"
                     )
+                    refresh_client = self._get_pooled_client(token_url)
+                    refreshed = self._try_refresh_token(refresh_client, stored_to_refresh)
+                    if refreshed is not None:
+                        new_access_token = refreshed.access_token
+
+            if new_access_token is not None:
+                _rewind_files(files)
+                req_headers["Authorization"] = f"Bearer {new_access_token}"
+                resp = self._send_with_retries(
+                    client,
+                    upper_method,
+                    url,
+                    params=params,
+                    json_body=json_body,
+                    data=data,
+                    files=files,
+                    headers=req_headers,
+                    allow_retry=allow_retry,
+                )
+            else:
+                refresh_failed = True
+
+        # Controlled redirect loop stripping Authorization & Cookie across distinct origins
+        if follow_redirects:
+            hops = 0
+            cur_method = upper_method
+            cur_url = str(resp.request.url)
+            cur_headers = dict(req_headers)
+            cur_json = json_body
+            cur_data = data
+            cur_files = files
+            while resp.status_code in REDIRECT_STATUSES and hops < MAX_REDIRECT_HOPS:
+                location = resp.headers.get("Location")
+                if not location:
+                    break
+                next_url = urljoin(cur_url, location)
+                if _origin_tuple(next_url) != _origin_tuple(cur_url):
+                    cur_headers = {
+                        k: v
+                        for k, v in cur_headers.items()
+                        if k.lower() not in ("authorization", "cookie")
+                    }
+                if resp.status_code in (301, 302, 303) and cur_method != "HEAD":
+                    cur_method = "GET"
+                    cur_json = None
+                    cur_data = None
+                    cur_files = None
+                    cur_headers = {
+                        k: v
+                        for k, v in cur_headers.items()
+                        if k.lower() not in ("content-type", "content-length")
+                    }
                 else:
-                    refresh_failed = True
+                    _rewind_files(cur_files)
 
-            # Controlled redirect loop stripping Authorization & Cookie across distinct origins
-            if follow_redirects:
-                hops = 0
-                cur_method = upper_method
-                cur_url = str(resp.request.url)
-                cur_headers = dict(req_headers)
-                cur_json = json_body
-                cur_data = data
-                cur_files = files
-                while resp.status_code in REDIRECT_STATUSES and hops < MAX_REDIRECT_HOPS:
-                    location = resp.headers.get("Location")
-                    if not location:
-                        break
-                    next_url = urljoin(cur_url, location)
-                    if _origin_tuple(next_url) != _origin_tuple(cur_url):
-                        cur_headers = {
-                            k: v
-                            for k, v in cur_headers.items()
-                            if k.lower() not in ("authorization", "cookie")
-                        }
-                    if resp.status_code in (301, 302, 303) and cur_method != "HEAD":
-                        cur_method = "GET"
-                        cur_json = None
-                        cur_data = None
-                        cur_files = None
-                        cur_headers = {
-                            k: v
-                            for k, v in cur_headers.items()
-                            if k.lower() not in ("content-type", "content-length")
-                        }
-                    else:
-                        _rewind_files(cur_files)
-
-                    if is_loopback_url(next_url) != is_loopback_url(url):
-                        with self.new_external_http_client(target_url=next_url) as hop_client:
-                            resp = self._send_with_retries(
-                                hop_client,
-                                cur_method,
-                                next_url,
-                                params=None,
-                                json_body=cur_json,
-                                data=cur_data,
-                                files=cur_files,
-                                headers=cur_headers,
-                                allow_retry=cur_method in IDEMPOTENT_METHODS,
-                            )
-                    else:
+                if is_loopback_url(next_url) != is_loopback_url(url):
+                    with self.new_external_http_client(target_url=next_url) as hop_client:
                         resp = self._send_with_retries(
-                            client,
+                            hop_client,
                             cur_method,
                             next_url,
                             params=None,
@@ -699,8 +743,20 @@ class RestClient:
                             headers=cur_headers,
                             allow_retry=cur_method in IDEMPOTENT_METHODS,
                         )
-                    cur_url = next_url
-                    hops += 1
+                else:
+                    resp = self._send_with_retries(
+                        client,
+                        cur_method,
+                        next_url,
+                        params=None,
+                        json_body=cur_json,
+                        data=cur_data,
+                        files=cur_files,
+                        headers=cur_headers,
+                        allow_retry=cur_method in IDEMPOTENT_METHODS,
+                    )
+                cur_url = next_url
+                hops += 1
 
         if resp.status_code >= 400:
             raise build_error_for_response(resp, refresh_failed=refresh_failed)

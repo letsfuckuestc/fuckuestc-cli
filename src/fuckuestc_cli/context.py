@@ -55,6 +55,11 @@ class CliContext:
             )
         return self._client
 
+    def close(self) -> None:
+        """Close underlying pooled HTTP client resources if initialized."""
+        if self._client is not None:
+            self._client.close()
+
     def request(
         self,
         service: Literal["account", "bbs", "wiki"],

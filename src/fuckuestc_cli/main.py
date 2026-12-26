@@ -38,12 +38,17 @@ _HOISTABLE_VALUE_FLAGS = frozenset(
         "--account-url",
         "--wiki-url",
         "--bbs-url",
+        "-f",
+        "--format",
     }
 )
 
 
-def _resolve_leaf_option_names(root_group: TyperGroup, args: list[str]) -> set[str]:
-    """Walk subcommand path in `args` to discover option flags owned by the leaf command."""
+def _resolve_leaf_option_names(root_group: TyperGroup, args: list[str]) -> tuple[set[str], set[str]]:
+    """Walk subcommand path in `args` to discover option flags owned by the leaf command.
+
+    Returns (all_owned_opts, value_taking_owned_opts).
+    """
     cur: Any = root_group
     idx = 0
     while idx < len(args):
@@ -52,7 +57,7 @@ def _resolve_leaf_option_names(root_group: TyperGroup, args: list[str]) -> set[s
             break
         if tok.startswith("-"):
             # Skip known root value flag arguments while scanning for subcommand tokens
-            if tok in _HOISTABLE_VALUE_FLAGS or tok in ("-f", "--format"):
+            if tok in _HOISTABLE_VALUE_FLAGS:
                 idx += 2
             else:
                 idx += 1
@@ -65,18 +70,25 @@ def _resolve_leaf_option_names(root_group: TyperGroup, args: list[str]) -> set[s
             break
 
     owned: set[str] = set()
+    value_owned: set[str] = set()
     if cur is not root_group:
         for param in getattr(cur, "params", ()):
-            owned.update(getattr(param, "opts", ()))
-            owned.update(getattr(param, "secondary_opts", ()))
-    return owned
+            opts = tuple(getattr(param, "opts", ())) + tuple(getattr(param, "secondary_opts", ()))
+            owned.update(opts)
+            if (
+                getattr(param, "param_type_name", None) == "option"
+                and not getattr(param, "is_flag", False)
+                and not getattr(param, "count", False)
+            ):
+                value_owned.update(opts)
+    return owned, value_owned
 
 
 def _hoist_global_options(
     root_group: TyperGroup, args: list[str]
 ) -> tuple[list[str], bool]:
     """Hoist unambiguous root options placed after subcommands; track whether --yes was seen."""
-    leaf_opts = _resolve_leaf_option_names(root_group, args)
+    leaf_opts, leaf_value_opts = _resolve_leaf_option_names(root_group, args)
     hoisted: list[str] = []
     remaining: list[str] = []
     saw_yes = False
@@ -88,7 +100,15 @@ def _hoist_global_options(
             remaining.extend(args[i:])
             break
 
-        if tok in ("--yes", "-y"):
+        # Preserve leaf value options and their arguments intact so values like `--match -f`
+        # or subcommand-owned `-f spec.json` are never mistakenly hoisted.
+        if tok in leaf_value_opts and (i + 1) < len(args):
+            remaining.append(tok)
+            remaining.append(args[i + 1])
+            i += 2
+            continue
+
+        if tok in ("--yes", "-y") and tok not in leaf_opts:
             saw_yes = True
 
         if tok in _HOISTABLE_BOOL_FLAGS and tok not in leaf_opts:
@@ -130,24 +150,29 @@ class RootCliGroup(TyperGroup):
 
     def invoke(self, ctx: Any) -> Any:
         try:
-            result = super().invoke(ctx)
-        except CliError as err:
-            cli_ctx = ctx.obj if isinstance(getattr(ctx, "obj", None), CliContext) else None
-            is_json = (
-                cli_ctx.is_json
-                if cli_ctx is not None
-                else (not sys.stdout.isatty())
-            )
-            emit_error(err, is_json=is_json)
-            raise typer.Exit(code=int(err.exit_code)) from err
+            try:
+                result = super().invoke(ctx)
+            except CliError as err:
+                cli_ctx = ctx.obj if isinstance(getattr(ctx, "obj", None), CliContext) else None
+                is_json = (
+                    cli_ctx.is_json
+                    if cli_ctx is not None
+                    else (not sys.stdout.isatty())
+                )
+                emit_error(err, is_json=is_json)
+                raise typer.Exit(code=int(err.exit_code)) from err
 
-        cli_ctx = ctx.obj if isinstance(getattr(ctx, "obj", None), CliContext) else None
-        if cli_ctx is not None:
-            maybe_notify_update(
-                cli_ctx,
-                invoked_subcommand=getattr(ctx, "invoked_subcommand", None),
-            )
-        return result
+            cli_ctx = ctx.obj if isinstance(getattr(ctx, "obj", None), CliContext) else None
+            if cli_ctx is not None:
+                maybe_notify_update(
+                    cli_ctx,
+                    invoked_subcommand=getattr(ctx, "invoked_subcommand", None),
+                )
+            return result
+        finally:
+            cli_ctx = ctx.obj if isinstance(getattr(ctx, "obj", None), CliContext) else None
+            if cli_ctx is not None:
+                cli_ctx.close()
 
 
 app = typer.Typer(
