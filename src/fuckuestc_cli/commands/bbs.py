@@ -20,7 +20,6 @@ from ..bbcode import (
     bbcode_to_markdown,
     bbcode_to_plain,
     enrich_timestamp_iso,
-    extract_attachment_ids,
     extract_attachment_refs,
     format_bbs_timestamp,
 )
@@ -547,25 +546,836 @@ def _render_search_markdown(
     return "\n".join(lines).rstrip() + "\n"
 
 
-def _render_thread_markdown(thread: dict[str, Any], posts: Sequence[dict[str, Any]]) -> str:
-    subject = str(thread.get("subject") or f"Thread #{thread.get('thread_id', '')}")
+_VALID_THREAD_MEDIA_ORDERS = frozenset({"asc", "desc", "hot"})
+_MAX_FLOOR_SPAN = 10_000
+_FLOOR_GAP_COALESCE = 20
+_MAX_NON_IMAGE_ATTACHMENT_RESOLVES = 50
+_MAX_MEDIA_PAGES = 10
+_FLOOR_TOKEN_RANGE_RE = re.compile(r"^(\d+)\s*-\s*(\d+)$")
+
+
+def _attachment_md_label(att: dict[str, Any], *, plain: bool) -> str:
+    aid = att.get("attachment_id", "")
+    filename = str(att.get("filename") or att.get("alt") or f"attachment-{aid}").strip()
+    url = str(att.get("url") or att.get("orig_url") or "").strip()
+    kind = str(att.get("kind") or "").lower()
+    ctype = str(att.get("content_type") or "").lower()
+    is_image = kind == "image" or ctype.startswith("image/")
+    if plain:
+        if url:
+            return f"[{'图片' if is_image else '附件'}: {filename} ({url})]"
+        return f"[{'图片' if is_image else '附件'}: {filename}]"
+    safe_name = filename.replace("[", "\\[").replace("]", "\\]")
+    if url:
+        return f"![{safe_name}]({url})" if is_image else f"[{safe_name}]({url})"
+    return f"[附件 #{aid}: {safe_name}]"
+
+
+def _make_attachment_resolver(
+    att_by_id: dict[int, dict[str, Any]] | None,
+    *,
+    plain: bool,
+):
+    if not att_by_id:
+        return None
+
+    def _resolve(aid: int, _raw: str) -> str:
+        att = att_by_id.get(aid)
+        if att is None:
+            return f"[附件 #{aid}]"
+        return _attachment_md_label(att, plain=plain)
+
+    return _resolve
+
+
+def _render_thread_markdown(
+    thread: dict[str, Any],
+    posts: Sequence[dict[str, Any]],
+    *,
+    raw: bool = False,
+    att_by_id: dict[int, dict[str, Any]] | None = None,
+) -> str:
+    tid = thread.get("thread_id", "")
+    subject = str(thread.get("subject") or f"Thread #{tid}")
     forum_name = str(thread.get("forum_name") or "")
     author = str(thread.get("author") or "")
-    header_bits = [bit for bit in (f"Forum: {forum_name}" if forum_name else "", f"Author: {author}" if author else "") if bit]
+    created_str = format_bbs_timestamp(thread.get("created_at"))
+    header_bits = [
+        bit
+        for bit in (
+            f"Thread: #{tid}" if tid != "" else "",
+            f"Forum: {forum_name}" if forum_name else "",
+            f"Author: {author}" if author else "",
+            f"Created: {created_str}" if created_str else "",
+        )
+        if bit
+    ]
+    resolver = _make_attachment_resolver(att_by_id, plain=False)
     lines = [f"# {subject}"]
     if header_bits:
         lines.append(" · ".join(header_bits))
     lines.append("")
     for post in posts:
         seq = post.get("sequence_no")
-        p_author = post.get("author") or ""
-        posted_at = post.get("posted_at") or ""
+        p_author = str(post.get("author") or "").strip()
+        posted_str = format_bbs_timestamp(post.get("posted_at"))
         floor_label = f"#{seq}" if seq is not None else "Post"
-        lines.append(f"## {floor_label} {p_author} ({posted_at})".strip())
+        head_parts = [floor_label]
+        if p_author:
+            head_parts.append(p_author)
+        if posted_str:
+            head_parts.append(f"({posted_str})")
+        lines.append("## " + " ".join(head_parts))
         lines.append("")
-        lines.append(str(post.get("content") or ""))
+        raw_content = str(post.get("content") or "")
+        body = raw_content if raw else bbcode_to_markdown(raw_content, attachment_resolver=resolver)
+        lines.append(body)
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
+
+
+def _render_thread_plain(
+    thread: dict[str, Any],
+    posts: Sequence[dict[str, Any]],
+    *,
+    raw: bool = False,
+    att_by_id: dict[int, dict[str, Any]] | None = None,
+) -> str:
+    tid = thread.get("thread_id", "")
+    subject = str(thread.get("subject") or f"Thread #{tid}")
+    forum_name = str(thread.get("forum_name") or "")
+    resolver = _make_attachment_resolver(att_by_id, plain=True)
+    title_line = f"{subject} (tid={tid})" if tid != "" else subject
+    if forum_name:
+        title_line = f"{title_line} [{forum_name}]"
+    lines = [title_line, ""]
+    for post in posts:
+        seq = post.get("sequence_no")
+        p_author = str(post.get("author") or "").strip()
+        posted_str = format_bbs_timestamp(post.get("posted_at"))
+        floor_label = f"#{seq}" if seq is not None else "Post"
+        head_parts = [floor_label]
+        if p_author:
+            head_parts.append(p_author)
+        if posted_str:
+            head_parts.append(f"({posted_str})")
+        lines.append(" ".join(head_parts))
+        raw_content = str(post.get("content") or "")
+        body = raw_content if raw else bbcode_to_plain(raw_content, attachment_resolver=resolver)
+        if body:
+            lines.append(body)
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _parse_tids_source(positional_tids: Sequence[int] | None, tids_file: str | None) -> list[int]:
+    resolved: list[int] = []
+    seen: set[int] = set()
+
+    def _add_tid(val: int, source_label: str) -> None:
+        if val <= 0:
+            raise CliError(f"Thread ID must be a positive integer in {source_label} (got {val}).", ExitCode.USAGE)
+        if val not in seen:
+            seen.add(val)
+            resolved.append(val)
+
+    if positional_tids:
+        for t in positional_tids:
+            _add_tid(int(t), "arguments")
+
+    if tids_file is not None:
+        if tids_file == "-":
+            raw_text = sys.stdin.read()
+            source_label = "stdin"
+        else:
+            path = Path(tids_file)
+            if not path.is_file():
+                raise CliError(f"Thread IDs file not found: {tids_file}", ExitCode.USAGE)
+            try:
+                raw_text = path.read_text(encoding="utf-8")
+            except OSError as exc:
+                raise CliError(f"Failed to read --tids-file '{tids_file}': {exc}", ExitCode.USAGE) from exc
+            source_label = str(path)
+
+        for line in raw_text.splitlines():
+            clean_line = line.split("#", 1)[0].strip()
+            if not clean_line:
+                continue
+            for tok in re.split(r"[\s,]+", clean_line):
+                tok = tok.strip()
+                if not tok:
+                    continue
+                try:
+                    tid_val = int(tok)
+                except ValueError as exc:
+                    raise CliError(
+                        f"Invalid thread ID '{tok}' in {source_label}.",
+                        ExitCode.USAGE,
+                    ) from exc
+                _add_tid(tid_val, source_label)
+
+    if not resolved:
+        raise CliError(
+            "Provide at least one positive thread ID or --tids-file <path|->.",
+            ExitCode.USAGE,
+        )
+    return resolved
+
+
+def _parse_floor_intervals(raw_floors: str, *, include_op: bool = False) -> list[tuple[int, int]]:
+    intervals: list[tuple[int, int]] = []
+    for tok in _split_csv(raw_floors):
+        if tok.isdigit():
+            val = int(tok)
+            if val <= 0:
+                raise CliError(f"Floor number must be >= 1 in --floors (got '{tok}').", ExitCode.USAGE)
+            intervals.append((val, val))
+            continue
+        m = _FLOOR_TOKEN_RANGE_RE.fullmatch(tok)
+        if not m:
+            raise CliError(
+                f"Invalid floor slice '{tok}' in --floors. Use e.g. '1,125-135'.",
+                ExitCode.USAGE,
+            )
+        lo, hi = int(m.group(1)), int(m.group(2))
+        if lo <= 0 or hi < lo:
+            raise CliError(
+                f"Invalid floor range '{tok}' in --floors (start must be >= 1 and <= end).",
+                ExitCode.USAGE,
+            )
+        intervals.append((lo, hi))
+
+    if not intervals:
+        raise CliError("--floors must specify at least one floor or range (e.g. '1,125-135').", ExitCode.USAGE)
+
+    if include_op:
+        intervals.append((1, 1))
+
+    intervals.sort()
+    merged: list[tuple[int, int]] = []
+    for lo, hi in intervals:
+        if merged and lo <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
+
+    total_requested = sum(hi - lo + 1 for lo, hi in merged)
+    if total_requested > _MAX_FLOOR_SPAN:
+        raise CliError(
+            f"--floors requests {total_requested} floors (max {_MAX_FLOOR_SPAN}). Narrow your floor ranges.",
+            ExitCode.USAGE,
+        )
+    return merged
+
+
+def _coalesce_fetch_spans(intervals: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
+    if not intervals:
+        return []
+    spans: list[tuple[int, int]] = [intervals[0]]
+    for lo, hi in intervals[1:]:
+        prev_lo, prev_hi = spans[-1]
+        if lo - prev_hi <= _FLOOR_GAP_COALESCE:
+            spans[-1] = (prev_lo, max(prev_hi, hi))
+        else:
+            spans.append((lo, hi))
+    return spans
+
+
+def _floor_in_intervals(seq: Any, intervals: Sequence[tuple[int, int]]) -> bool:
+    if not isinstance(seq, int):
+        return False
+    return any(lo <= seq <= hi for lo, hi in intervals)
+
+
+def _is_op_post(post: dict[str, Any], thread_info: dict[str, Any]) -> bool:
+    if post.get("sequence_no") == 1:
+        return True
+    t_aid = thread_info.get("author_id")
+    p_aid = post.get("author_id")
+    if isinstance(t_aid, int) and t_aid > 0 and isinstance(p_aid, int) and p_aid > 0:
+        return p_aid == t_aid
+    t_author = str(thread_info.get("author") or "").strip()
+    p_author = str(post.get("author") or "").strip()
+    return bool(t_author and p_author and p_author == t_author)
+
+
+def _post_matches_keyword(post: dict[str, Any], keyword_lower: str) -> bool:
+    raw_content = str(post.get("content") or "")
+    if keyword_lower in raw_content.lower():
+        return True
+    return keyword_lower in bbcode_to_plain(raw_content).lower()
+
+
+def _fetch_thread_floors(
+    cli_ctx: CliContext,
+    tid: int,
+    exact_intervals: Sequence[tuple[int, int]],
+) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
+    """Fetch targeted floor intervals via GET /api/threads/<tid>?full=1 with deleted-floor seek."""
+    spans = _coalesce_fetch_spans(exact_intervals)
+    by_key: dict[tuple[int, str], dict[str, Any]] = {}
+    thread_info: dict[str, Any] = {}
+    last_data: dict[str, Any] = {}
+    total_post_count: int | None = None
+
+    def _record_posts(batch: Sequence[dict[str, Any]]) -> None:
+        for idx, p in enumerate(batch):
+            seq = p.get("sequence_no")
+            seq_key = int(seq) if isinstance(seq, int) else -1
+            spid = str(p.get("source_post_id") or f"idx-{idx}-{seq_key}")
+            by_key[(seq_key, spid)] = p
+
+    for span_lo, span_hi in spans:
+        span_size = span_hi - span_lo + 1
+        req_limit = min(500, max(span_size, 1))
+        probe_offset = max(0, span_lo - 1)
+        visited_offsets: set[int] = set()
+        iterations = 0
+        reached_lo = False
+
+        while iterations < 30:
+            if probe_offset in visited_offsets:
+                break
+            visited_offsets.add(probe_offset)
+            iterations += 1
+            data = cli_ctx.request_json(
+                "bbs",
+                "GET",
+                f"/api/threads/{tid}",
+                params={
+                    "full": 1,
+                    "offset": probe_offset,
+                    "limit": req_limit,
+                    "max_chars": 1_000_000,
+                },
+            )
+            _check_not_incomplete(data, context_label="Full thread read")
+            last_data = data
+            if not thread_info and isinstance(data.get("thread"), dict):
+                thread_info = data["thread"]
+            if isinstance(data.get("post_count"), int):
+                total_post_count = int(data["post_count"])
+
+            batch = list(data.get("posts") or [])
+            _record_posts(batch)
+
+            if not batch:
+                if probe_offset == 0:
+                    break
+                if total_post_count is not None:
+                    if total_post_count <= 0:
+                        break
+                    fallback_off = max(0, total_post_count - req_limit)
+                    if fallback_off < probe_offset and fallback_off not in visited_offsets:
+                        probe_offset = fallback_off
+                        continue
+                    break
+                next_probe = probe_offset // 2
+                if next_probe not in visited_offsets:
+                    probe_offset = next_probe
+                    continue
+                break
+
+            first_seq = batch[0].get("sequence_no")
+            last_seq = batch[-1].get("sequence_no")
+
+            if (
+                not reached_lo
+                and isinstance(first_seq, int)
+                and first_seq > span_lo
+                and probe_offset > 0
+            ):
+                step = max(first_seq - span_lo, 1)
+                next_probe = max(0, probe_offset - step)
+                if next_probe not in visited_offsets:
+                    probe_offset = next_probe
+                    continue
+
+            reached_lo = True
+            has_more = bool(data.get("has_more")) or (data.get("complete") is False)
+            if isinstance(last_seq, int) and last_seq >= span_hi:
+                break
+            if not has_more:
+                break
+            next_off = data.get("next_offset")
+            if next_off is None:
+                next_off = probe_offset + len(batch)
+            next_off_int = int(next_off)
+            if next_off_int <= probe_offset:
+                break
+            probe_offset = next_off_int
+
+    matched_posts = [
+        post
+        for post in by_key.values()
+        if _floor_in_intervals(post.get("sequence_no"), exact_intervals)
+    ]
+    matched_posts.sort(
+        key=lambda p: (
+            int(p["sequence_no"]) if isinstance(p.get("sequence_no"), int) else 10**9,
+            str(p.get("source_post_id") or ""),
+        )
+    )
+    meta = {
+        "post_count": total_post_count if total_post_count is not None else last_data.get("post_count", len(matched_posts)),
+    }
+    return thread_info, matched_posts, meta
+
+
+def _hydrate_thread_attachments(
+    cli_ctx: CliContext,
+    tid: int,
+    posts: Sequence[dict[str, Any]],
+) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    """Hydrate attachment metadata via /api/thread/<tid>/media and fallback /api/attachment/<aid>."""
+    returned_spids = {str(p.get("source_post_id") or "") for p in posts if p.get("source_post_id")}
+    returned_seqs = {int(p["sequence_no"]) for p in posts if isinstance(p.get("sequence_no"), int)}
+    inline_aids: list[int] = []
+    seen_inline: set[int] = set()
+    for p in posts:
+        for aid in p.get("attachment_ids") or ():
+            aid_int = int(aid)
+            if aid_int not in seen_inline:
+                seen_inline.add(aid_int)
+                inline_aids.append(aid_int)
+
+    att_by_id: dict[int, dict[str, Any]] = {}
+    by_spid: dict[str, list[dict[str, Any]]] = {}
+
+    # 1) Bulk-fetch image attachment metadata in 1 request via /api/thread/<tid>/media
+    cursor: str | None = None
+    for _ in range(_MAX_MEDIA_PAGES):
+        params: dict[str, Any] = {"limit": 120}
+        if cursor:
+            params["cursor"] = cursor
+        try:
+            media_data = cli_ctx.request_json("bbs", "GET", f"/api/thread/{tid}/media", params=params)
+        except CliError:
+            break
+        if not isinstance(media_data, dict):
+            break
+        items = list(media_data.get("items") or [])
+        for it in items:
+            raw_aid = it.get("attachment_id")
+            if raw_aid is None:
+                continue
+            aid_int = int(raw_aid)
+            spid = str(it.get("source_post_id") or "")
+            seq = it.get("sequence_no")
+            relevant = (
+                aid_int in seen_inline
+                or (spid and spid in returned_spids)
+                or (isinstance(seq, int) and seq in returned_seqs)
+            )
+            if not relevant:
+                continue
+            entry: dict[str, Any] = {
+                "attachment_id": aid_int,
+                "filename": str(it.get("alt") or aid_int),
+                "kind": "image",
+                "url": str(it.get("orig_url") or it.get("preview_url") or ""),
+                "preview_url": str(it.get("preview_url") or ""),
+                "size_label": str(it.get("orig_label") or ""),
+                "source_post_id": spid,
+                "sequence_no": seq,
+            }
+            if aid_int not in att_by_id:
+                att_by_id[aid_int] = entry
+                if spid:
+                    by_spid.setdefault(spid, []).append(entry)
+        if not media_data.get("has_more") or not media_data.get("next_cursor"):
+            break
+        cursor = str(media_data["next_cursor"])
+
+    # 2) Resolve any remaining non-image inline [attach]<aid>[/attach] IDs via /api/attachment/<aid>
+    missing_aids = [aid for aid in inline_aids if aid not in att_by_id][:_MAX_NON_IMAGE_ATTACHMENT_RESOLVES]
+    for aid in missing_aids:
+        try:
+            info = cli_ctx.request_json("bbs", "GET", f"/api/attachment/{aid}")
+        except CliError as err:
+            att_by_id[aid] = {
+                "attachment_id": aid,
+                "error": err.message,
+                "exit_code": int(err.exit_code),
+            }
+            continue
+        if isinstance(info, dict):
+            att_by_id[aid] = {
+                "attachment_id": aid,
+                "filename": str(info.get("filename") or aid),
+                "content_type": str(info.get("content_type") or ""),
+                "kind": "image" if str(info.get("content_type") or "").startswith("image/") else "file",
+                "url": str(info.get("url") or ""),
+                "byte_count": info.get("byte_count") or info.get("downloaded_size") or info.get("source_size"),
+            }
+
+    # Preserve ordered unique thread-level attachment list
+    ordered_atts: list[dict[str, Any]] = []
+    emitted_aids: set[int] = set()
+    for p in posts:
+        spid = str(p.get("source_post_id") or "")
+        for aid in p.get("attachment_ids") or ():
+            aid_int = int(aid)
+            if aid_int in att_by_id and aid_int not in emitted_aids:
+                emitted_aids.add(aid_int)
+                ordered_atts.append(att_by_id[aid_int])
+        for entry in by_spid.get(spid, ()):
+            aid_int = int(entry["attachment_id"])
+            if aid_int not in emitted_aids:
+                emitted_aids.add(aid_int)
+                ordered_atts.append(entry)
+
+    return att_by_id, ordered_atts, by_spid
+
+
+def _finalize_thread_payload(
+    cli_ctx: CliContext,
+    tid: int,
+    base_payload: dict[str, Any],
+    raw_posts: Sequence[dict[str, Any]],
+    *,
+    clean: bool,
+    with_attachments: bool,
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], dict[int, dict[str, Any]]]:
+    """Enrich thread & posts with ISO timestamps, attachment_ids, optional hydration, and optional cleaning."""
+    raw_thread = base_payload.get("thread") if isinstance(base_payload.get("thread"), dict) else {}
+    thread_info = enrich_timestamp_iso(dict(raw_thread), ("created_at", "latest_post_at"))
+
+    prepared_posts: list[dict[str, Any]] = []
+    render_posts: list[dict[str, Any]] = []
+    all_att_ids: list[int] = []
+    seen_att_ids: set[int] = set()
+    raw_contents: list[str] = []
+
+    for post in raw_posts:
+        p = enrich_timestamp_iso(dict(post), ("posted_at",))
+        raw_text = str(p.get("content") or "")
+        raw_contents.append(raw_text)
+        refs = extract_attachment_refs(raw_text)
+        if refs:
+            aids = [int(r["attachment_id"]) for r in refs]
+            p["attachment_ids"] = aids
+            for aid in aids:
+                if aid not in seen_att_ids:
+                    seen_att_ids.add(aid)
+                    all_att_ids.append(aid)
+        prepared_posts.append(p)
+        render_posts.append(dict(p))
+
+    att_by_id: dict[int, dict[str, Any]] = {}
+    thread_atts: list[dict[str, Any]] = []
+    by_spid: dict[str, list[dict[str, Any]]] = {}
+    if with_attachments:
+        att_by_id, thread_atts, by_spid = _hydrate_thread_attachments(cli_ctx, tid, prepared_posts)
+        for p, rp in zip(prepared_posts, render_posts, strict=True):
+            spid = str(p.get("source_post_id") or "")
+            p_atts: list[dict[str, Any]] = []
+            seen_p: set[int] = set()
+            for aid in p.get("attachment_ids") or ():
+                aid_int = int(aid)
+                if aid_int in att_by_id and aid_int not in seen_p:
+                    seen_p.add(aid_int)
+                    p_atts.append(att_by_id[aid_int])
+            for entry in by_spid.get(spid, ()):
+                aid_int = int(entry["attachment_id"])
+                if aid_int not in seen_p:
+                    seen_p.add(aid_int)
+                    p_atts.append(entry)
+            if p_atts:
+                p["attachments"] = p_atts
+                rp["attachments"] = p_atts
+
+    if clean:
+        md_resolver = _make_attachment_resolver(att_by_id, plain=False)
+        for p, raw_text in zip(prepared_posts, raw_contents, strict=True):
+            p["content"] = bbcode_to_markdown(raw_text, attachment_resolver=md_resolver)
+
+    out_payload = {
+        **base_payload,
+        "thread": thread_info,
+        "posts": prepared_posts,
+    }
+    if all_att_ids:
+        out_payload["attachment_ids"] = all_att_ids
+    if with_attachments:
+        out_payload["attachments"] = thread_atts
+    return out_payload, prepared_posts, render_posts, att_by_id
+
+
+def _read_single_thread(
+    cli_ctx: CliContext,
+    tid: int,
+    *,
+    use_excerpt: bool,
+    resolved_page: int,
+    resolved_page_size: int,
+    offset: int,
+    limit: int,
+    max_chars: int,
+    all_pages: bool,
+    floor_intervals: list[tuple[int, int]] | None,
+    only_op: bool,
+    match_keyword: str | None,
+    include_op: bool,
+    clean: bool,
+    with_attachments: bool,
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], dict[int, dict[str, Any]], str | None]:
+    """Fetch, optionally slice/filter, and enrich one thread.
+
+    Returns (payload, json_posts, raw_render_posts, att_map, stderr_hint).
+    """
+    stderr_hint: str | None = None
+
+    if use_excerpt:
+        if not all_pages:
+            data = cli_ctx.request_json(
+                "bbs",
+                "GET",
+                f"/api/threads/{tid}",
+                params={"page": resolved_page, "page_size": resolved_page_size},
+            )
+            _check_not_incomplete(data, context_label="Thread read")
+            posts = list(data.get("posts") or [])
+            if bool(data.get("has_more")):
+                stderr_hint = (
+                    f"[fu] 当前仅显示第 {resolved_page} 页（{len(posts)} 层）；"
+                    f"加 --all 可拉取整帖全部楼层，或加 --page {resolved_page + 1} 继续翻页。\n"
+                )
+            payload, final_posts, render_posts, att_map = _finalize_thread_payload(
+                cli_ctx, tid, data, posts, clean=clean, with_attachments=with_attachments
+            )
+            return payload, final_posts, render_posts, att_map, stderr_hint
+
+        cur_page = resolved_page
+        stitched_posts: list[dict[str, Any]] = []
+        thread_info: dict[str, Any] = {}
+        last_data: dict[str, Any] = {}
+        while True:
+            data = cli_ctx.request_json(
+                "bbs",
+                "GET",
+                f"/api/threads/{tid}",
+                params={"page": cur_page, "page_size": resolved_page_size},
+            )
+            _check_not_incomplete(data, context_label="Thread read")
+            if not thread_info and isinstance(data.get("thread"), dict):
+                thread_info = data["thread"]
+            batch = list(data.get("posts") or [])
+            stitched_posts.extend(batch)
+            last_data = data
+            if not data.get("has_more") or not batch:
+                break
+            cur_page += 1
+
+        merged = {
+            **last_data,
+            "thread": thread_info,
+            "page": resolved_page,
+            "page_size": resolved_page_size,
+            "has_more": False,
+            "posts": stitched_posts,
+        }
+        payload, final_posts, render_posts, att_map = _finalize_thread_payload(
+            cli_ctx, tid, merged, stitched_posts, clean=clean, with_attachments=with_attachments
+        )
+        return payload, final_posts, render_posts, att_map, None
+
+    # Full-content mode with optional slicing/filtering (--floors / --only-op / --match / --include-op)
+    has_slice_or_filter = bool(floor_intervals or only_op or match_keyword)
+    if has_slice_or_filter:
+        if floor_intervals is not None:
+            thread_info, candidate_posts, floor_meta = _fetch_thread_floors(cli_ctx, tid, floor_intervals)
+            total_posts = floor_meta.get("post_count", len(candidate_posts))
+        else:
+            # Efficient full scan (up to 500 posts / 1M chars per request) for --only-op / --match
+            scan_limit = min(500, max(limit, 500))
+            scan_max_chars = min(1_000_000, max(max_chars, 1_000_000))
+            cur_offset = offset
+            candidate_posts = []
+            thread_info = {}
+            last_data = {}
+            while True:
+                data = cli_ctx.request_json(
+                    "bbs",
+                    "GET",
+                    f"/api/threads/{tid}",
+                    params={
+                        "full": 1,
+                        "offset": cur_offset,
+                        "limit": scan_limit,
+                        "max_chars": scan_max_chars,
+                    },
+                )
+                _check_not_incomplete(data, context_label="Full thread read")
+                if not thread_info and isinstance(data.get("thread"), dict):
+                    thread_info = data["thread"]
+                batch = list(data.get("posts") or [])
+                candidate_posts.extend(batch)
+                last_data = data
+                is_complete = bool(data.get("complete")) or not bool(
+                    data.get("has_more", not data.get("complete", True))
+                )
+                if is_complete:
+                    break
+                next_offset = data.get("next_offset")
+                if next_offset is None or int(next_offset) <= cur_offset or not batch:
+                    raise CliError(
+                        f"Full thread pagination stalled at offset {cur_offset} before complete=True",
+                        ExitCode.INCOMPLETE,
+                        payload=data,
+                    )
+                cur_offset = int(next_offset)
+            total_posts = last_data.get("post_count", len(candidate_posts))
+
+        kw_lower = match_keyword.lower() if match_keyword else None
+        filtered_posts: list[dict[str, Any]] = []
+        for post in candidate_posts:
+            is_first = post.get("sequence_no") == 1
+            if include_op and is_first:
+                filtered_posts.append(post)
+                continue
+            if only_op and not _is_op_post(post, thread_info):
+                continue
+            if kw_lower is not None and not _post_matches_keyword(post, kw_lower):
+                continue
+            filtered_posts.append(post)
+
+        # If --include-op was set with --offset > 0 and #1 wasn't in candidate_posts, fetch #1 separately
+        if include_op and not any(p.get("sequence_no") == 1 for p in filtered_posts):
+            op_data = cli_ctx.request_json(
+                "bbs",
+                "GET",
+                f"/api/threads/{tid}",
+                params={"full": 1, "offset": 0, "limit": 1, "max_chars": 1_000_000},
+            )
+            _check_not_incomplete(op_data, context_label="Full thread read")
+            if not thread_info and isinstance(op_data.get("thread"), dict):
+                thread_info = op_data["thread"]
+            op_posts = list(op_data.get("posts") or [])
+            if op_posts:
+                filtered_posts.insert(0, op_posts[0])
+
+        total_chars = sum(len(str(p.get("content") or "")) for p in filtered_posts)
+        filtered_payload: dict[str, Any] = {
+            "thread": thread_info,
+            "post_count": total_posts,
+            "returned_post_count": len(filtered_posts),
+            "returned_characters": total_chars,
+            "complete": True,
+            "has_more": False,
+            "next_offset": None,
+            "filtered": True,
+            "filters": {
+                "floors": [f"{lo}-{hi}" if lo != hi else str(lo) for lo, hi in floor_intervals] if floor_intervals else None,
+                "only_op": only_op,
+                "match": match_keyword,
+                "include_op": include_op,
+            },
+            "posts": filtered_posts,
+        }
+        payload, final_posts, render_posts, att_map = _finalize_thread_payload(
+            cli_ctx, tid, filtered_payload, filtered_posts, clean=clean, with_attachments=with_attachments
+        )
+        return payload, final_posts, render_posts, att_map, None
+
+    if not all_pages:
+        data = cli_ctx.request_json(
+            "bbs",
+            "GET",
+            f"/api/threads/{tid}",
+            params={
+                "full": 1,
+                "offset": offset,
+                "limit": limit,
+                "max_chars": max_chars,
+            },
+        )
+        _check_not_incomplete(data, context_label="Full thread read")
+        posts = list(data.get("posts") or [])
+        if include_op and offset > 0 and not any(p.get("sequence_no") == 1 for p in posts):
+            op_data = cli_ctx.request_json(
+                "bbs",
+                "GET",
+                f"/api/threads/{tid}",
+                params={"full": 1, "offset": 0, "limit": 1, "max_chars": max_chars},
+            )
+            _check_not_incomplete(op_data, context_label="Full thread read")
+            op_posts = list(op_data.get("posts") or [])
+            if op_posts:
+                posts = [op_posts[0], *posts]
+        has_more = bool(data.get("has_more")) or (data.get("complete") is False)
+        if has_more:
+            next_off = data.get("next_offset")
+            if next_off is None:
+                next_off = offset + len(posts)
+            shown = offset + len(posts) if offset == 0 else len(posts)
+            label = f"前 {shown} 层" if offset == 0 else f"当前 {shown} 层（offset={offset}）"
+            stderr_hint = (
+                f"[fu] 当前仅显示{label}；加 --all 可拉取整帖全部楼层，或加 --offset {next_off} 继续翻页。\n"
+            )
+        payload, final_posts, render_posts, att_map = _finalize_thread_payload(
+            cli_ctx, tid, data, posts, clean=clean, with_attachments=with_attachments
+        )
+        return payload, final_posts, render_posts, att_map, stderr_hint
+
+    cur_offset = offset
+    stitched_posts = []
+    total_chars = 0
+    thread_info = {}
+    last_data = {}
+
+    while True:
+        data = cli_ctx.request_json(
+            "bbs",
+            "GET",
+            f"/api/threads/{tid}",
+            params={
+                "full": 1,
+                "offset": cur_offset,
+                "limit": limit,
+                "max_chars": max_chars,
+            },
+        )
+        _check_not_incomplete(data, context_label="Full thread read")
+        if not thread_info and isinstance(data.get("thread"), dict):
+            thread_info = data["thread"]
+        batch = list(data.get("posts") or [])
+        stitched_posts.extend(batch)
+        total_chars += sum(len(str(p.get("content") or "")) for p in batch)
+        last_data = data
+
+        is_complete = bool(data.get("complete")) or not bool(data.get("has_more", not data.get("complete", True)))
+        if is_complete:
+            break
+
+        next_offset = data.get("next_offset")
+        if next_offset is None or int(next_offset) <= cur_offset or not batch:
+            raise CliError(
+                f"Full thread pagination stalled at offset {cur_offset} before complete=True",
+                ExitCode.INCOMPLETE,
+                payload=data,
+            )
+        cur_offset = int(next_offset)
+
+    stitched = {
+        **last_data,
+        "thread": thread_info,
+        "offset": offset,
+        "limit": limit,
+        "max_characters": max_chars,
+        "post_count": last_data.get("post_count", len(stitched_posts)),
+        "returned_post_count": len(stitched_posts),
+        "returned_characters": total_chars,
+        "complete": True,
+        "has_more": False,
+        "next_offset": None,
+        "truncated_by": [],
+        "posts": stitched_posts,
+    }
+    payload, final_posts, render_posts, att_map = _finalize_thread_payload(
+        cli_ctx, tid, stitched, stitched_posts, clean=clean, with_attachments=with_attachments
+    )
+    return payload, final_posts, render_posts, att_map, None
 
 
 # ---------------------------------------------------------------------------
@@ -1069,7 +1879,22 @@ def bbs_search(
 @thread_app.command("read")
 def bbs_thread_read(
     ctx: typer.Context,
-    tid: int = typer.Argument(..., min=1, help="Thread ID to read."),
+    tids: list[int] | None = typer.Argument(
+        None,
+        help="One or more thread IDs to read (or pass --tids-file <path|->).",
+    ),
+    tids_file: str | None = typer.Option(
+        None,
+        "--tids-file",
+        help="Read thread IDs from file path or '-' for stdin (whitespace/comma-separated).",
+    ),
+    concurrency: int = typer.Option(
+        4,
+        "--concurrency",
+        min=1,
+        max=8,
+        help="Max concurrent requests when reading multiple threads.",
+    ),
     page: int | None = typer.Option(
         None,
         "--page",
@@ -1094,14 +1919,72 @@ def bbs_thread_read(
         help="Fetch unexcerpted full post bodies (?full=1; default unless --excerpt or --page is passed).",
     ),
     offset: int = typer.Option(0, "--offset", min=0, help="Starting post offset in full mode."),
-    limit: int = typer.Option(100, "--limit", min=1, max=100, help="Max posts per request in full mode."),
-    max_chars: int = typer.Option(80000, "--max-chars", min=1000, help="Max characters per request in full mode."),
+    limit: int = typer.Option(100, "--limit", min=1, max=500, help="Max posts per request in full mode (up to 500)."),
+    max_chars: int = typer.Option(
+        80000,
+        "--max-chars",
+        min=1000,
+        max=1_000_000,
+        help="Max characters per request in full mode (up to 1,000,000).",
+    ),
     all_pages: bool = typer.Option(False, "--all", help="Loop pagination until complete thread is stitched."),
+    floors: str | None = typer.Option(
+        None,
+        "--floors",
+        help="Read specific floor(s)/ranges, e.g. '1,125-135' (targeted full-mode fetch).",
+    ),
+    only_op: bool = typer.Option(
+        False,
+        "--only-op",
+        help="Keep only posts by the thread author (OP / #1).",
+    ),
+    match: str | None = typer.Option(
+        None,
+        "--match",
+        help="Filter posts containing keyword (case-insensitive substring match).",
+    ),
+    include_op: bool = typer.Option(
+        False,
+        "--include-op",
+        help="Always include floor #1 (OP) alongside --match, --floors, or --offset.",
+    ),
+    clean: bool = typer.Option(
+        False,
+        "--clean",
+        help="Clean Discuz BBCode in JSON/JSONL post content output.",
+    ),
+    raw: bool = typer.Option(
+        False,
+        "--raw",
+        help="Keep raw uncleaned BBCode in markdown/plain/table output.",
+    ),
+    with_attachments: bool = typer.Option(
+        False,
+        "--with-attachments",
+        help="Hydrate attachment metadata via /api/thread/<tid>/media (+ /api/attachment/<aid> for non-images).",
+    ),
 ) -> None:
-    """Read an archived thread via GET /api/threads/<tid> (defaults to full post bodies)."""
+    """Read one or more archived threads via GET /api/threads/<tid> (defaults to full post bodies)."""
     cli_ctx = get_context(ctx)
     if excerpt and full:
         raise CliError("Cannot specify both --excerpt and --full.", ExitCode.USAGE)
+    if clean and raw:
+        raise CliError("Cannot specify both --clean and --raw.", ExitCode.USAGE)
+
+    resolved_tids = _parse_tids_source(tids, tids_file)
+    match_kw = (match or "").strip() or None
+    use_excerpt = excerpt or ((not full) and (page is not None or page_size is not None))
+    if use_excerpt and (floors is not None or only_op or match_kw is not None or include_op):
+        raise CliError(
+            "--floors, --only-op, --match, and --include-op require full mode (cannot combine with --excerpt/--page).",
+            ExitCode.USAGE,
+        )
+
+    floor_intervals = (
+        _parse_floor_intervals(floors, include_op=include_op) if floors is not None else None
+    )
+    resolved_page = page if page is not None else 1
+    resolved_page_size = page_size if page_size is not None else 20
 
     columns = (
         ("sequence_no", "Floor"),
@@ -1110,182 +1993,257 @@ def bbs_thread_read(
         ("content", "Content"),
     )
 
-    use_excerpt = excerpt or ((not full) and (page is not None or page_size is not None))
-    resolved_page = page if page is not None else 1
-    resolved_page_size = page_size if page_size is not None else 20
-
-    if use_excerpt:
-        if not all_pages:
-            data = cli_ctx.request_json(
-                "bbs",
-                "GET",
-                f"/api/threads/{tid}",
-                params={"page": resolved_page, "page_size": resolved_page_size},
-            )
-            _check_not_incomplete(data, context_label="Thread read")
-            thread_info = data.get("thread") or {}
-            posts = data.get("posts") or []
-            md = _render_thread_markdown(thread_info, posts)
-            _emit_collection(
-                cli_ctx,
-                data,
-                posts,
-                columns=columns,
-                title=str(thread_info.get("subject") or f"Thread #{tid}"),
-                plain_field="content",
-                markdown_text=md,
-            )
-            if bool(data.get("has_more")) and not cli_ctx.is_json and not cli_ctx.quiet:
-                sys.stderr.write(
-                    f"[fu] 当前仅显示第 {resolved_page} 页（{len(posts)} 层）；"
-                    f"加 --all 可拉取整帖全部楼层，或加 --page {resolved_page + 1} 继续翻页。\n"
-                )
-                sys.stderr.flush()
-            return
-
-        cur_page = resolved_page
-        stitched_posts: list[dict[str, Any]] = []
-        thread_info = {}
-        last_data: dict[str, Any] = {}
-        while True:
-            data = cli_ctx.request_json(
-                "bbs",
-                "GET",
-                f"/api/threads/{tid}",
-                params={"page": cur_page, "page_size": resolved_page_size},
-            )
-            _check_not_incomplete(data, context_label="Thread read")
-            if not thread_info and isinstance(data.get("thread"), dict):
-                thread_info = data["thread"]
-            batch = list(data.get("posts") or [])
-            stitched_posts.extend(batch)
-            last_data = data
-            if not data.get("has_more") or not batch:
-                break
-            cur_page += 1
-
-        merged = {
-            **last_data,
-            "thread": thread_info,
-            "page": resolved_page,
-            "page_size": resolved_page_size,
-            "has_more": False,
-            "posts": stitched_posts,
-        }
-        md = _render_thread_markdown(thread_info, stitched_posts)
+    is_batch = len(resolved_tids) > 1 or tids_file is not None
+    if not is_batch:
+        tid = resolved_tids[0]
+        payload, posts, render_posts, att_map, stderr_hint = _read_single_thread(
+            cli_ctx,
+            tid,
+            use_excerpt=use_excerpt,
+            resolved_page=resolved_page,
+            resolved_page_size=resolved_page_size,
+            offset=offset,
+            limit=limit,
+            max_chars=max_chars,
+            all_pages=all_pages,
+            floor_intervals=floor_intervals,
+            only_op=only_op,
+            match_keyword=match_kw,
+            include_op=include_op,
+            clean=clean,
+            with_attachments=with_attachments,
+        )
+        thread_info = payload.get("thread") or {}
+        md = _render_thread_markdown(thread_info, render_posts, raw=raw, att_by_id=att_map)
+        plain_doc = _render_thread_plain(thread_info, render_posts, raw=raw, att_by_id=att_map)
+        eff = getattr(cli_ctx, "effective_format", cli_ctx.format)
+        if eff in ("json", "jsonl"):
+            emit_rows = posts
+        else:
+            plain_resolver = _make_attachment_resolver(att_map, plain=True)
+            emit_rows = [
+                {
+                    **p,
+                    "posted_at": format_bbs_timestamp(p.get("posted_at")),
+                    "content": (
+                        str(p.get("content") or "")
+                        if raw
+                        else bbcode_to_plain(p.get("content"), attachment_resolver=plain_resolver)
+                    ),
+                }
+                for p in render_posts
+            ]
         _emit_collection(
             cli_ctx,
-            merged,
-            stitched_posts,
+            payload,
+            emit_rows,
             columns=columns,
             title=str(thread_info.get("subject") or f"Thread #{tid}"),
             plain_field="content",
             markdown_text=md,
+            plain_text=plain_doc,
         )
-        return
-
-    # Full-content mode (default): GET /api/threads/<tid>?full=1&offset=&limit=&max_chars=
-    if not all_pages:
-        data = cli_ctx.request_json(
-            "bbs",
-            "GET",
-            f"/api/threads/{tid}",
-            params={
-                "full": 1,
-                "offset": offset,
-                "limit": limit,
-                "max_chars": max_chars,
-            },
-        )
-        _check_not_incomplete(data, context_label="Full thread read")
-        thread_info = data.get("thread") or {}
-        posts = data.get("posts") or []
-        md = _render_thread_markdown(thread_info, posts)
-        _emit_collection(
-            cli_ctx,
-            data,
-            posts,
-            columns=columns,
-            title=str(thread_info.get("subject") or f"Thread #{tid}"),
-            plain_field="content",
-            markdown_text=md,
-        )
-        has_more = bool(data.get("has_more")) or (data.get("complete") is False)
-        if has_more and not cli_ctx.is_json and not cli_ctx.quiet:
-            next_off = data.get("next_offset")
-            if next_off is None:
-                next_off = offset + len(posts)
-            shown = offset + len(posts) if offset == 0 else len(posts)
-            label = f"前 {shown} 层" if offset == 0 else f"当前 {shown} 层（offset={offset}）"
-            sys.stderr.write(
-                f"[fu] 当前仅显示{label}；加 --all 可拉取整帖全部楼层，或加 --offset {next_off} 继续翻页。\n"
-            )
+        if stderr_hint and not cli_ctx.is_json and not cli_ctx.quiet:
+            sys.stderr.write(stderr_hint)
             sys.stderr.flush()
         return
 
-    cur_offset = offset
-    stitched_posts = []
-    total_chars = 0
-    thread_info = {}
-    last_data = {}
-
-    while True:
-        data = cli_ctx.request_json(
-            "bbs",
-            "GET",
-            f"/api/threads/{tid}",
-            params={
-                "full": 1,
-                "offset": cur_offset,
-                "limit": limit,
-                "max_chars": max_chars,
-            },
-        )
-        _check_not_incomplete(data, context_label="Full thread read")
-        if not thread_info and isinstance(data.get("thread"), dict):
-            thread_info = data["thread"]
-        batch = list(data.get("posts") or [])
-        stitched_posts.extend(batch)
-        total_chars += sum(len(str(p.get("content") or "")) for p in batch)
-        last_data = data
-
-        is_complete = bool(data.get("complete")) or not bool(data.get("has_more", not data.get("complete", True)))
-        if is_complete:
-            break
-
-        next_offset = data.get("next_offset")
-        if next_offset is None or int(next_offset) <= cur_offset or not batch:
-            raise CliError(
-                f"Full thread pagination stalled at offset {cur_offset} before complete=True",
-                ExitCode.INCOMPLETE,
-                payload=data,
+    # Multi-thread concurrent batch mode sharing the pooled Keep-Alive HTTP client
+    def _worker(
+        target_tid: int,
+    ) -> tuple[int, dict[str, Any] | None, list[dict[str, Any]], dict[int, dict[str, Any]], CliError | None]:
+        try:
+            payload, _posts, render_posts, att_map, _hint = _read_single_thread(
+                cli_ctx,
+                target_tid,
+                use_excerpt=use_excerpt,
+                resolved_page=resolved_page,
+                resolved_page_size=resolved_page_size,
+                offset=offset,
+                limit=limit,
+                max_chars=max_chars,
+                all_pages=all_pages,
+                floor_intervals=floor_intervals,
+                only_op=only_op,
+                match_keyword=match_kw,
+                include_op=include_op,
+                clean=clean,
+                with_attachments=with_attachments,
             )
-        cur_offset = int(next_offset)
+            return target_tid, payload, render_posts, att_map, None
+        except CliError as err:
+            return target_tid, None, [], {}, err
 
-    stitched = {
-        **last_data,
-        "thread": thread_info,
-        "offset": offset,
-        "limit": limit,
-        "max_characters": max_chars,
-        "post_count": last_data.get("post_count", len(stitched_posts)),
-        "returned_post_count": len(stitched_posts),
-        "returned_characters": total_chars,
-        "complete": True,
-        "has_more": False,
-        "next_offset": None,
-        "truncated_by": [],
-        "posts": stitched_posts,
+    max_workers = min(concurrency, len(resolved_tids))
+    if max_workers <= 1:
+        worker_results = [_worker(t) for t in resolved_tids]
+    else:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            worker_results = list(pool.map(_worker, resolved_tids))
+
+    threads_out: list[dict[str, Any]] = []
+    render_posts_list: list[list[dict[str, Any]]] = []
+    att_maps: list[dict[int, dict[str, Any]]] = []
+    errors_out: list[dict[str, Any]] = []
+
+    for target_tid, payload, rposts, att_map, err in worker_results:
+        if err is not None or payload is None:
+            errors_out.append(
+                {
+                    "thread_id": target_tid,
+                    "error": err.message if err is not None else "Unknown error",
+                    "exit_code": int(err.exit_code) if err is not None else int(ExitCode.ERROR),
+                }
+            )
+        else:
+            threads_out.append(payload)
+            render_posts_list.append(rposts)
+            att_maps.append(att_map)
+
+    batch_payload: dict[str, Any] = {
+        "count": len(resolved_tids),
+        "succeeded": len(threads_out),
+        "failed": len(errors_out),
+        "threads": threads_out,
+        "errors": errors_out,
     }
-    md = _render_thread_markdown(thread_info, stitched_posts)
+    md_docs = [
+        _render_thread_markdown(t.get("thread") or {}, rposts, raw=raw, att_by_id=amap)
+        for t, rposts, amap in zip(threads_out, render_posts_list, att_maps, strict=True)
+    ]
+    plain_docs = [
+        _render_thread_plain(t.get("thread") or {}, rposts, raw=raw, att_by_id=amap)
+        for t, rposts, amap in zip(threads_out, render_posts_list, att_maps, strict=True)
+    ]
+    batch_md = "\n---\n\n".join(doc.rstrip() for doc in md_docs) + ("\n" if md_docs else "")
+    batch_plain = (
+        "\n========================================\n\n".join(doc.rstrip() for doc in plain_docs)
+        + ("\n" if plain_docs else "")
+    )
+    summary_rows = [
+        {
+            "thread_id": (t.get("thread") or {}).get("thread_id"),
+            "forum_name": (t.get("thread") or {}).get("forum_name") or "",
+            "subject": (t.get("thread") or {}).get("subject") or "",
+            "author": (t.get("thread") or {}).get("author") or "",
+            "returned_post_count": len(t.get("posts") or []),
+            "latest_post_at": format_bbs_timestamp((t.get("thread") or {}).get("latest_post_at")),
+        }
+        for t in threads_out
+    ]
+    batch_columns = (
+        ("thread_id", "Thread ID"),
+        ("forum_name", "Forum"),
+        ("subject", "Subject"),
+        ("author", "Author"),
+        ("returned_post_count", "Posts"),
+        ("latest_post_at", "Latest Post"),
+    )
+    eff = getattr(cli_ctx, "effective_format", cli_ctx.format)
+    emit_rows = threads_out if eff == "jsonl" else summary_rows
     _emit_collection(
         cli_ctx,
-        stitched,
-        stitched_posts,
+        batch_payload,
+        emit_rows,
+        columns=batch_columns,
+        title=f"BBS Threads ({len(threads_out)}/{len(resolved_tids)})",
+        plain_field="thread_id",
+        markdown_text=batch_md,
+        plain_text=batch_plain,
+    )
+    if errors_out:
+        if not cli_ctx.quiet:
+            failed_ids = ",".join(str(e["thread_id"]) for e in errors_out[:10])
+            suffix = "..." if len(errors_out) > 10 else ""
+            sys.stderr.write(
+                f"[fu] 批量读取部分失败：成功 {len(threads_out)} 帖，失败 {len(errors_out)} 帖（tid={failed_ids}{suffix}）。\n"
+            )
+            sys.stderr.flush()
+        raise typer.Exit(code=int(ExitCode.INCOMPLETE))
+
+
+@thread_app.command("media")
+def bbs_thread_media(
+    ctx: typer.Context,
+    tid: int = typer.Argument(..., min=1, help="Thread ID to list image attachments for."),
+    only_op: bool = typer.Option(False, "--only-op", help="Only include image attachments posted by OP."),
+    author: str | None = typer.Option(None, "--author", help="Filter by author username."),
+    author_id: int | None = typer.Option(None, "--author-id", min=1, help="Filter by author UID."),
+    order: str = typer.Option("asc", "--order", help="Floor order: asc, desc, or hot."),
+    limit: int = typer.Option(60, "--limit", min=1, max=120, help="Images per page (1-120)."),
+    cursor: str | None = typer.Option(None, "--cursor", help="Pagination cursor from previous response."),
+    all_pages: bool = typer.Option(False, "--all", help="Fetch all cursor pages for this thread."),
+) -> None:
+    """List image attachments in a thread via GET /api/thread/<tid>/media."""
+    cli_ctx = get_context(ctx)
+    norm_order = order.strip().lower()
+    if norm_order not in _VALID_THREAD_MEDIA_ORDERS:
+        raise CliError(
+            f"Invalid --order '{order}'. Must be one of: asc, desc, hot.",
+            ExitCode.USAGE,
+        )
+
+    def _build_media_params(cur_cursor: str | None) -> dict[str, Any]:
+        p: dict[str, Any] = {"order": norm_order, "limit": limit}
+        if only_op:
+            p["only_op"] = "1"
+        if author and author.strip():
+            p["author"] = author.strip()
+        if author_id is not None:
+            p["author_id"] = author_id
+        if cur_cursor:
+            p["cursor"] = cur_cursor
+        return p
+
+    columns = (
+        ("sequence_no", "Floor"),
+        ("attachment_id", "Attachment ID"),
+        ("alt", "Filename"),
+        ("orig_label", "Size"),
+        ("author", "Author"),
+        ("orig_url", "URL"),
+    )
+
+    first = cli_ctx.request_json("bbs", "GET", f"/api/thread/{tid}/media", params=_build_media_params(cursor))
+    if not all_pages or not isinstance(first, dict):
+        items = list(first.get("items") or []) if isinstance(first, dict) else []
+        _emit_collection(
+            cli_ctx,
+            first,
+            items,
+            columns=columns,
+            title=f"Thread #{tid} Media",
+            plain_field="attachment_id",
+        )
+        return
+
+    all_items: list[dict[str, Any]] = list(first.get("items") or [])
+    last = first
+    seen_cursors: set[str] = set()
+    while last.get("has_more") and last.get("next_cursor"):
+        nxt = str(last["next_cursor"])
+        if nxt in seen_cursors:
+            break
+        seen_cursors.add(nxt)
+        page_data = cli_ctx.request_json("bbs", "GET", f"/api/thread/{tid}/media", params=_build_media_params(nxt))
+        if not isinstance(page_data, dict):
+            break
+        all_items.extend(page_data.get("items") or [])
+        last = page_data
+
+    merged = {
+        **last,
+        "has_more": False,
+        "next_cursor": None,
+        "items": all_items,
+    }
+    _emit_collection(
+        cli_ctx,
+        merged,
+        all_items,
         columns=columns,
-        title=str(thread_info.get("subject") or f"Thread #{tid}"),
-        plain_field="content",
-        markdown_text=md,
+        title=f"Thread #{tid} Media",
+        plain_field="attachment_id",
     )
 
 
