@@ -107,6 +107,7 @@ class CliContext:
         title: str | None = None,
         plain_field: str | None = None,
         markdown_text: str | None = None,
+        plain_text: str | None = None,
     ) -> None:
         emit_output(
             data,
@@ -116,6 +117,7 @@ class CliContext:
             title=title,
             plain_field=plain_field,
             markdown_text=markdown_text,
+            plain_text=plain_text,
         )
 
     def confirm_or_abort(self, prompt: str) -> None:

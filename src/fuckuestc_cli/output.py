@@ -155,6 +155,7 @@ def emit_output(
     title: str | None = None,
     plain_field: str | None = None,
     markdown_text: str | None = None,
+    plain_text: str | None = None,
 ) -> None:
     """Render structured CLI output to stdout."""
     fmt = effective_format.lower()
@@ -207,7 +208,9 @@ def emit_output(
             for row in rows:
                 if isinstance(row, Mapping):
                     cells = [
-                        _format_cell(_lookup_path(row, k)).replace("|", "\\|").replace("\n", " ")
+                        _format_table_cell(_lookup_path(row, k), field_key=k)
+                        .replace("|", "\\|")
+                        .replace("\n", " ")
                         for k, _ in resolved_cols
                     ]
                 else:
@@ -219,7 +222,8 @@ def emit_output(
         if isinstance(data, Mapping):
             lines = [f"## {title}\n"] if title else []
             for k, v in data.items():
-                lines.append(f"- **{k}**: {_format_cell(v)}")
+                key_str = str(k)
+                lines.append(f"- **{key_str}**: {_format_table_cell(v, field_key=key_str)}")
             sys.stdout.write("\n".join(lines) + "\n")
             sys.stdout.flush()
             return
@@ -228,6 +232,11 @@ def emit_output(
         return
 
     if fmt == "plain":
+        if plain_text is not None and not quiet:
+            text = plain_text if plain_text.endswith("\n") else plain_text + "\n"
+            sys.stdout.write(text)
+            sys.stdout.flush()
+            return
         if isinstance(data, str):
             sys.stdout.write(data if data.endswith("\n") else data + "\n")
             sys.stdout.flush()
