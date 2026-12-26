@@ -811,7 +811,7 @@ def _fetch_thread_floors(
     tid: int,
     exact_intervals: Sequence[tuple[int, int]],
 ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
-    """Fetch targeted floor intervals via GET /api/threads/<tid>?full=1 with deleted-floor seek."""
+    """Fetch targeted floor intervals via GET /api/threads/<tid>?full=1 with bounded binary/interpolation seek."""
     spans = _coalesce_fetch_spans(exact_intervals)
     by_key: dict[tuple[int, str], dict[str, Any]] = {}
     thread_info: dict[str, Any] = {}
@@ -827,15 +827,28 @@ def _fetch_thread_floors(
 
     for span_lo, span_hi in spans:
         span_size = span_hi - span_lo + 1
-        req_limit = min(500, max(span_size, 1))
+        req_limit = 1 if (span_lo == 1 and span_hi == 1) else min(500, max(span_size, 50))
         probe_offset = max(0, span_lo - 1)
+        if total_post_count is not None and total_post_count > 0:
+            probe_offset = min(probe_offset, max(0, total_post_count - req_limit))
+
+        lo_bound = 0
+        hi_bound: int | None = None
         visited_offsets: set[int] = set()
         iterations = 0
-        reached_lo = False
+        max_iterations = 40
+        span_done = False
 
-        while iterations < 30:
+        while iterations < max_iterations:
             if probe_offset in visited_offsets:
-                break
+                if hi_bound is not None and lo_bound < hi_bound:
+                    cand = (lo_bound + hi_bound) // 2
+                    if cand not in visited_offsets:
+                        probe_offset = cand
+                    else:
+                        break
+                else:
+                    break
             visited_offsets.add(probe_offset)
             iterations += 1
             data = cli_ctx.request_json(
@@ -858,52 +871,99 @@ def _fetch_thread_floors(
 
             batch = list(data.get("posts") or [])
             _record_posts(batch)
+            has_more = bool(data.get("has_more")) or (data.get("complete") is False)
 
             if not batch:
-                if probe_offset == 0:
+                if probe_offset <= lo_bound:
+                    span_done = True
                     break
+                hi_bound = probe_offset if hi_bound is None else min(hi_bound, probe_offset)
                 if total_post_count is not None:
                     if total_post_count <= 0:
+                        span_done = True
                         break
-                    fallback_off = max(0, total_post_count - req_limit)
-                    if fallback_off < probe_offset and fallback_off not in visited_offsets:
-                        probe_offset = fallback_off
+                    hi_bound = min(hi_bound, total_post_count)
+                    fallback = max(lo_bound, total_post_count - req_limit)
+                    if fallback < hi_bound and fallback not in visited_offsets:
+                        probe_offset = fallback
                         continue
+                if lo_bound >= hi_bound:
+                    span_done = True
                     break
-                next_probe = probe_offset // 2
-                if next_probe not in visited_offsets:
-                    probe_offset = next_probe
-                    continue
-                break
+                probe_offset = (lo_bound + hi_bound) // 2
+                continue
 
             first_seq = batch[0].get("sequence_no")
             last_seq = batch[-1].get("sequence_no")
+            next_off_raw = data.get("next_offset")
+            next_off = int(next_off_raw) if next_off_raw is not None else (probe_offset + len(batch))
 
-            if (
-                not reached_lo
-                and isinstance(first_seq, int)
-                and first_seq > span_lo
-                and probe_offset > 0
-            ):
-                step = max(first_seq - span_lo, 1)
-                next_probe = max(0, probe_offset - step)
-                if next_probe not in visited_offsets:
-                    probe_offset = next_probe
-                    continue
+            # Case 1: Overshot span_lo (first_seq > span_lo) and earlier offsets remain
+            if isinstance(first_seq, int) and first_seq > span_lo and probe_offset > lo_bound:
+                hi_bound = probe_offset if hi_bound is None else min(hi_bound, probe_offset)
+                est = max(lo_bound, probe_offset - max(first_seq - span_lo, 1))
+                if est >= hi_bound or est in visited_offsets:
+                    est = (lo_bound + hi_bound) // 2
+                probe_offset = est
+                continue
 
-            reached_lo = True
-            has_more = bool(data.get("has_more")) or (data.get("complete") is False)
+            # Case 2: Undershot span_lo (last_seq < span_lo)
+            if isinstance(last_seq, int) and last_seq < span_lo:
+                if not has_more:
+                    span_done = True
+                    break
+                if next_off <= probe_offset:
+                    raise CliError(
+                        f"Floor seek stalled at offset {probe_offset} before floor #{span_lo}.",
+                        ExitCode.INCOMPLETE,
+                        payload=data,
+                    )
+                lo_bound = max(lo_bound, next_off)
+                if hi_bound is not None:
+                    if lo_bound >= hi_bound:
+                        # span_lo itself sits in a deleted hole right before hi_bound;
+                        # check whether span_hi still requires continuing from hi_bound.
+                        already_max = max(
+                            (k[0] for k in by_key if k[0] >= span_lo),
+                            default=-1,
+                        )
+                        if already_max >= span_hi:
+                            span_done = True
+                            break
+                        probe_offset = hi_bound
+                        hi_bound = None
+                        continue
+                    if hi_bound - lo_bound <= req_limit:
+                        probe_offset = lo_bound
+                    else:
+                        probe_offset = (lo_bound + hi_bound) // 2
+                else:
+                    probe_offset = next_off
+                continue
+
+            # Case 3: We cover span_lo (or span_lo was deleted at lo_bound); advance until span_hi
             if isinstance(last_seq, int) and last_seq >= span_hi:
+                span_done = True
                 break
             if not has_more:
+                span_done = True
                 break
-            next_off = data.get("next_offset")
-            if next_off is None:
-                next_off = probe_offset + len(batch)
-            next_off_int = int(next_off)
-            if next_off_int <= probe_offset:
-                break
-            probe_offset = next_off_int
+            if next_off <= probe_offset:
+                raise CliError(
+                    f"Floor scan stalled at offset {probe_offset} before floor #{span_hi}.",
+                    ExitCode.INCOMPLETE,
+                    payload=data,
+                )
+            lo_bound = max(lo_bound, next_off)
+            hi_bound = None
+            probe_offset = next_off
+
+        if not span_done:
+            raise CliError(
+                f"Targeted floor fetch for {span_lo}-{span_hi} did not complete within {max_iterations} requests.",
+                ExitCode.INCOMPLETE,
+                payload=last_data or None,
+            )
 
     matched_posts = [
         post
@@ -926,8 +986,15 @@ def _hydrate_thread_attachments(
     cli_ctx: CliContext,
     tid: int,
     posts: Sequence[dict[str, Any]],
-) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+) -> tuple[
+    dict[int, dict[str, Any]],
+    list[dict[str, Any]],
+    dict[str, list[dict[str, Any]]],
+    dict[int, list[dict[str, Any]]],
+]:
     """Hydrate attachment metadata via /api/thread/<tid>/media and fallback /api/attachment/<aid>."""
+    if not posts:
+        return {}, [], {}, {}
     returned_spids = {str(p.get("source_post_id") or "") for p in posts if p.get("source_post_id")}
     returned_seqs = {int(p["sequence_no"]) for p in posts if isinstance(p.get("sequence_no"), int)}
     inline_aids: list[int] = []
@@ -941,6 +1008,7 @@ def _hydrate_thread_attachments(
 
     att_by_id: dict[int, dict[str, Any]] = {}
     by_spid: dict[str, list[dict[str, Any]]] = {}
+    by_seq: dict[int, list[dict[str, Any]]] = {}
 
     # 1) Bulk-fetch image attachment metadata in 1 request via /api/thread/<tid>/media
     cursor: str | None = None
@@ -983,6 +1051,8 @@ def _hydrate_thread_attachments(
                 att_by_id[aid_int] = entry
                 if spid:
                     by_spid.setdefault(spid, []).append(entry)
+                if isinstance(seq, int):
+                    by_seq.setdefault(seq, []).append(entry)
         if not media_data.get("has_more") or not media_data.get("next_cursor"):
             break
         cursor = str(media_data["next_cursor"])
@@ -1014,6 +1084,7 @@ def _hydrate_thread_attachments(
     emitted_aids: set[int] = set()
     for p in posts:
         spid = str(p.get("source_post_id") or "")
+        seq = p.get("sequence_no")
         for aid in p.get("attachment_ids") or ():
             aid_int = int(aid)
             if aid_int in att_by_id and aid_int not in emitted_aids:
@@ -1024,8 +1095,14 @@ def _hydrate_thread_attachments(
             if aid_int not in emitted_aids:
                 emitted_aids.add(aid_int)
                 ordered_atts.append(entry)
+        if isinstance(seq, int):
+            for entry in by_seq.get(seq, ()):
+                aid_int = int(entry["attachment_id"])
+                if aid_int not in emitted_aids:
+                    emitted_aids.add(aid_int)
+                    ordered_atts.append(entry)
 
-    return att_by_id, ordered_atts, by_spid
+    return att_by_id, ordered_atts, by_spid, by_seq
 
 
 def _finalize_thread_payload(
@@ -1065,10 +1142,12 @@ def _finalize_thread_payload(
     att_by_id: dict[int, dict[str, Any]] = {}
     thread_atts: list[dict[str, Any]] = []
     by_spid: dict[str, list[dict[str, Any]]] = {}
+    by_seq: dict[int, list[dict[str, Any]]] = {}
     if with_attachments:
-        att_by_id, thread_atts, by_spid = _hydrate_thread_attachments(cli_ctx, tid, prepared_posts)
+        att_by_id, thread_atts, by_spid, by_seq = _hydrate_thread_attachments(cli_ctx, tid, prepared_posts)
         for p, rp in zip(prepared_posts, render_posts, strict=True):
             spid = str(p.get("source_post_id") or "")
+            seq = p.get("sequence_no")
             p_atts: list[dict[str, Any]] = []
             seen_p: set[int] = set()
             for aid in p.get("attachment_ids") or ():
@@ -1081,6 +1160,12 @@ def _finalize_thread_payload(
                 if aid_int not in seen_p:
                     seen_p.add(aid_int)
                     p_atts.append(entry)
+            if isinstance(seq, int):
+                for entry in by_seq.get(seq, ()):
+                    aid_int = int(entry["attachment_id"])
+                    if aid_int not in seen_p:
+                        seen_p.add(aid_int)
+                        p_atts.append(entry)
             if p_atts:
                 p["attachments"] = p_atts
                 rp["attachments"] = p_atts
@@ -1240,7 +1325,7 @@ def _read_single_thread(
                 continue
             filtered_posts.append(post)
 
-        # If --include-op was set with --offset > 0 and #1 wasn't in candidate_posts, fetch #1 separately
+        # If --include-op was set and #1 wasn't already present, fetch offset=0 and prepend ONLY true #1
         if include_op and not any(p.get("sequence_no") == 1 for p in filtered_posts):
             op_data = cli_ctx.request_json(
                 "bbs",
@@ -1252,8 +1337,14 @@ def _read_single_thread(
             if not thread_info and isinstance(op_data.get("thread"), dict):
                 thread_info = op_data["thread"]
             op_posts = list(op_data.get("posts") or [])
-            if op_posts:
-                filtered_posts.insert(0, op_posts[0])
+            if op_posts and op_posts[0].get("sequence_no") == 1:
+                op_post = op_posts[0]
+                op_key = (op_post.get("sequence_no"), str(op_post.get("source_post_id") or ""))
+                existing_keys = {
+                    (p.get("sequence_no"), str(p.get("source_post_id") or "")) for p in filtered_posts
+                }
+                if op_key not in existing_keys:
+                    filtered_posts.insert(0, op_post)
 
         total_chars = sum(len(str(p.get("content") or "")) for p in filtered_posts)
         filtered_payload: dict[str, Any] = {
@@ -1291,7 +1382,9 @@ def _read_single_thread(
             },
         )
         _check_not_incomplete(data, context_label="Full thread read")
-        posts = list(data.get("posts") or [])
+        api_posts = list(data.get("posts") or [])
+        posts = list(api_posts)
+        prepended_op = False
         if include_op and offset > 0 and not any(p.get("sequence_no") == 1 for p in posts):
             op_data = cli_ctx.request_json(
                 "bbs",
@@ -1301,20 +1394,29 @@ def _read_single_thread(
             )
             _check_not_incomplete(op_data, context_label="Full thread read")
             op_posts = list(op_data.get("posts") or [])
-            if op_posts:
-                posts = [op_posts[0], *posts]
+            if op_posts and op_posts[0].get("sequence_no") == 1:
+                op_post = op_posts[0]
+                op_key = (op_post.get("sequence_no"), str(op_post.get("source_post_id") or ""))
+                existing_keys = {(p.get("sequence_no"), str(p.get("source_post_id") or "")) for p in posts}
+                if op_key not in existing_keys:
+                    posts = [op_post, *posts]
+                    prepended_op = True
+        out_base = dict(data)
+        if prepended_op:
+            out_base["returned_post_count"] = len(posts)
+            out_base["returned_characters"] = sum(len(str(p.get("content") or "")) for p in posts)
         has_more = bool(data.get("has_more")) or (data.get("complete") is False)
         if has_more:
             next_off = data.get("next_offset")
             if next_off is None:
-                next_off = offset + len(posts)
-            shown = offset + len(posts) if offset == 0 else len(posts)
+                next_off = offset + len(api_posts)
+            shown = offset + len(api_posts) if offset == 0 else len(posts)
             label = f"前 {shown} 层" if offset == 0 else f"当前 {shown} 层（offset={offset}）"
             stderr_hint = (
                 f"[fu] 当前仅显示{label}；加 --all 可拉取整帖全部楼层，或加 --offset {next_off} 继续翻页。\n"
             )
         payload, final_posts, render_posts, att_map = _finalize_thread_payload(
-            cli_ctx, tid, data, posts, clean=clean, with_attachments=with_attachments
+            cli_ctx, tid, out_base, posts, clean=clean, with_attachments=with_attachments
         )
         return payload, final_posts, render_posts, att_map, stderr_hint
 
@@ -1356,6 +1458,27 @@ def _read_single_thread(
                 payload=data,
             )
         cur_offset = int(next_offset)
+
+    if include_op and offset > 0 and not any(p.get("sequence_no") == 1 for p in stitched_posts):
+        op_data = cli_ctx.request_json(
+            "bbs",
+            "GET",
+            f"/api/threads/{tid}",
+            params={"full": 1, "offset": 0, "limit": 1, "max_chars": max_chars},
+        )
+        _check_not_incomplete(op_data, context_label="Full thread read")
+        if not thread_info and isinstance(op_data.get("thread"), dict):
+            thread_info = op_data["thread"]
+        op_posts = list(op_data.get("posts") or [])
+        if op_posts and op_posts[0].get("sequence_no") == 1:
+            op_post = op_posts[0]
+            op_key = (op_post.get("sequence_no"), str(op_post.get("source_post_id") or ""))
+            existing_keys = {
+                (p.get("sequence_no"), str(p.get("source_post_id") or "")) for p in stitched_posts
+            }
+            if op_key not in existing_keys:
+                stitched_posts.insert(0, op_post)
+                total_chars += len(str(op_post.get("content") or ""))
 
     stitched = {
         **last_data,
@@ -1712,7 +1835,8 @@ def bbs_search(
             final_payload: Any = {**payload_obj, "results": enriched_rows, "returned_count": len(enriched_rows)}
         else:
             final_payload = payload_obj
-        md_text = _render_search_markdown(enriched_rows, query=clean_query, raw=raw, grouped=grouped)
+        # Render markdown from raw_rows so --clean + -f markdown never double-unescapes or strips Markdown formatting
+        md_text = _render_search_markdown(raw_rows, query=clean_query, raw=raw, grouped=grouped)
         table_rows = [
             {
                 **row,
@@ -2074,6 +2198,8 @@ def bbs_thread_read(
         except CliError as err:
             return target_tid, None, [], {}, err
 
+    # Pre-warm pooled RestClient on main thread before fanning out concurrent workers
+    _ = cli_ctx.client
     max_workers = min(concurrency, len(resolved_tids))
     if max_workers <= 1:
         worker_results = [_worker(t) for t in resolved_tids]

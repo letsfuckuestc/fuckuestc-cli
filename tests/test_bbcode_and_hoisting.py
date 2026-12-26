@@ -96,6 +96,12 @@ def test_bbcode_cleaning_markdown_plain_code_and_attachments() -> None:
     truncated = "[quote][size=2][url=forum.php?mod=redirect&goto=findpost]未闭合摘要"
     assert bbcode_to_plain(truncated) == "未闭合摘要"
 
+    # ReDoS guard: unclosed [i=s] and [postbg] with long whitespace finish in linear time
+    t0 = time.monotonic()
+    assert bbcode_to_markdown("[i=s]" + " " * 5000 + "x") == "x"
+    assert bbcode_to_markdown("[postbg]" + " " * 5000 + "x") == "[postbg]" + " " * 5000 + "x"
+    assert (time.monotonic() - t0) < 0.25
+
 
 def test_bbs_timestamp_formatting_and_markdown_table_epochs(capsys: pytest.CaptureFixture[str]) -> None:
     ts = 1608607942  # 2020-12-22 11:32:22 +08:00
@@ -208,6 +214,23 @@ def test_global_format_flag_hoisting_and_subcommand_collision_safety(tmp_path: P
     posts = json.loads(r6.stdout)["posts"]
     assert len(posts) == 1
     assert posts[0]["sequence_no"] == 1
+
+    # 5. Trailing hoisted `-f json` overrides earlier prefix `--format plain` (no precedence reversal!)
+    r7 = runner.invoke(app, ["--format", "plain", "bbs", "bookmark", "export", "--format", "markdown", "-f", "json"])
+    assert r7.exit_code == 0, r7.output
+    assert json.loads(r7.stdout)["format"] == "markdown"
+
+
+def test_cli_context_lazy_client_is_thread_safe(tmp_path: Path) -> None:
+    from fuckuestc_cli.context import build_cli_context
+
+    ctx = build_cli_context(config_dir=tmp_path)
+    try:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            clients = list(pool.map(lambda _: ctx.client, range(16)))
+        assert len({id(c) for c in clients}) == 1
+    finally:
+        ctx.close()
 
 
 def test_rest_client_reuses_pooled_client_and_serializes_concurrent_401_refresh(

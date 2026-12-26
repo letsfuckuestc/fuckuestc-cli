@@ -44,13 +44,16 @@ _HOISTABLE_VALUE_FLAGS = frozenset(
 )
 
 
-def _resolve_leaf_option_names(root_group: TyperGroup, args: list[str]) -> tuple[set[str], set[str]]:
+def _resolve_leaf_option_names(
+    root_group: TyperGroup, args: list[str]
+) -> tuple[set[str], set[str], int]:
     """Walk subcommand path in `args` to discover option flags owned by the leaf command.
 
-    Returns (all_owned_opts, value_taking_owned_opts).
+    Returns (all_owned_opts, value_taking_owned_opts, first_subcommand_index).
     """
     cur: Any = root_group
     idx = 0
+    cmd_start_idx: int | None = None
     while idx < len(args):
         tok = args[idx]
         if tok == "--":
@@ -64,6 +67,8 @@ def _resolve_leaf_option_names(root_group: TyperGroup, args: list[str]) -> tuple
             continue
         commands = getattr(cur, "commands", None)
         if isinstance(commands, dict) and tok in commands:
+            if cmd_start_idx is None:
+                cmd_start_idx = idx
             cur = commands[tok]
             idx += 1
         else:
@@ -81,19 +86,31 @@ def _resolve_leaf_option_names(root_group: TyperGroup, args: list[str]) -> tuple
                 and not getattr(param, "count", False)
             ):
                 value_owned.update(opts)
-    return owned, value_owned
+    return owned, value_owned, (cmd_start_idx if cmd_start_idx is not None else len(args))
 
 
 def _hoist_global_options(
     root_group: TyperGroup, args: list[str]
 ) -> tuple[list[str], bool]:
     """Hoist unambiguous root options placed after subcommands; track whether --yes was seen."""
-    leaf_opts, leaf_value_opts = _resolve_leaf_option_names(root_group, args)
+    leaf_opts, leaf_value_opts, cmd_start_idx = _resolve_leaf_option_names(root_group, args)
+    prefix = list(args[:cmd_start_idx])
     hoisted: list[str] = []
     remaining: list[str] = []
     saw_yes = False
 
-    i = 0
+    # Inspect prefix (pre-subcommand root flags) for --yes/-y without modifying its order
+    p_i = 0
+    while p_i < len(prefix):
+        p_tok = prefix[p_i]
+        if p_tok in ("--yes", "-y"):
+            saw_yes = True
+        if p_tok in _HOISTABLE_VALUE_FLAGS and (p_i + 1) < len(prefix):
+            p_i += 2
+            continue
+        p_i += 1
+
+    i = cmd_start_idx
     while i < len(args):
         tok = args[i]
         if tok == "--":
@@ -135,7 +152,7 @@ def _hoist_global_options(
         remaining.append(tok)
         i += 1
 
-    return [*hoisted, *remaining], saw_yes
+    return [*prefix, *hoisted, *remaining], saw_yes
 
 
 class RootCliGroup(TyperGroup):

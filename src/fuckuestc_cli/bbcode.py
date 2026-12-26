@@ -18,8 +18,8 @@ _CODE_BLOCK_RE = re.compile(
     re.IGNORECASE,
 )
 _INLINE_CODE_RE = re.compile(r"(?<!`)`([^`\n]+)`(?!`)")
-_POSTBG_RE = re.compile(r"\[postbg\]\s*.*?\s*\[/postbg\]", re.IGNORECASE | re.DOTALL)
-_EDIT_NOTE_RE = re.compile(r"\[i=s\]\s*(.*?)\s*\[/i\]", re.IGNORECASE | re.DOTALL)
+_POSTBG_RE = re.compile(r"\[postbg\].*?\[/postbg\]", re.IGNORECASE | re.DOTALL)
+_EDIT_NOTE_RE = re.compile(r"\[i=s\](.*?)\[/i\]", re.IGNORECASE | re.DOTALL)
 _QUOTE_RE = re.compile(
     r"\[quote(?:=[^\]]*)?\](?!\((?:https?://|/))((?:(?!\[quote(?:=[^\]]*)?\](?!\((?:https?://|/))).)*?)\[/quote\]",
     re.IGNORECASE | re.DOTALL,

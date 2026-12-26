@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 import sys
+import threading
 from typing import Any, Literal
 
 import httpx
@@ -38,27 +39,33 @@ class CliContext:
     effective_format: str = "table"
     transport: httpx.BaseTransport | None = None
     _client: RestClient | None = field(default=None, init=False, repr=False)
+    _client_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
     @property
     def client(self) -> RestClient:
         if self._client is None:
-            self._client = RestClient(
-                profile_name=self.profile_name,
-                profile=self.profile,
-                timeout=self.timeout,
-                retries=self.retries,
-                verbose=self.verbose,
-                cli_token=self.cli_token,
-                no_proxy=self.no_proxy,
-                config_dir=self.config_dir,
-                transport=self.transport,
-            )
+            with self._client_lock:
+                if self._client is None:
+                    self._client = RestClient(
+                        profile_name=self.profile_name,
+                        profile=self.profile,
+                        timeout=self.timeout,
+                        retries=self.retries,
+                        verbose=self.verbose,
+                        cli_token=self.cli_token,
+                        no_proxy=self.no_proxy,
+                        config_dir=self.config_dir,
+                        transport=self.transport,
+                    )
         return self._client
 
     def close(self) -> None:
         """Close underlying pooled HTTP client resources if initialized."""
-        if self._client is not None:
-            self._client.close()
+        with self._client_lock:
+            client = self._client
+            self._client = None
+        if client is not None:
+            client.close()
 
     def request(
         self,

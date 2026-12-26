@@ -1187,3 +1187,114 @@ def test_bbs_thread_read_batch_positional_tids_file_stdin_and_partial_errors(tmp
     assert r_stdin.exit_code == 0, r_stdin.output
     assert [t["thread"]["thread_id"] for t in json.loads(r_stdin.stdout)["threads"]] == [101, 103]
 
+
+def test_bbs_review_regressions_floors_overshoot_include_op_and_clean_markdown() -> None:
+    # 1. Double-deleted-hole thread: floors 1..10, 21..50, 86..149 -> floor 50 sits at offset 39
+    holed_posts = [
+        {
+            "source_post_id": f"p{seq}",
+            "sequence_no": seq,
+            "author": "op" if seq == 1 else f"u{seq}",
+            "posted_at": 1608600000 + seq,
+            "content": f"floor {seq}",
+        }
+        for seq in list(range(1, 11)) + list(range(21, 51)) + list(range(86, 150))
+    ]
+    # Thread where #1 was deleted (starts at #2)
+    no_op_posts = [
+        {"source_post_id": "p2", "sequence_no": 2, "author": "u2", "posted_at": 1608600002, "content": "post 2"},
+        {"source_post_id": "p3", "sequence_no": 3, "author": "u3", "posted_at": 1608600003, "content": "post 3"},
+    ]
+    # Normal 5-post thread for --offset --all --include-op
+    five_posts = [
+        {"source_post_id": f"p{i}", "sequence_no": i, "author": "op" if i == 1 else f"u{i}", "posted_at": 1608600000 + i, "content": f"p{i}"}
+        for i in range(1, 6)
+    ]
+
+    media_calls = 0
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal media_calls
+        if req.url.path == "/api/search":
+            return httpx.Response(
+                200,
+                json={
+                    "query": "bold",
+                    "has_more": False,
+                    "results": [
+                        {
+                            "thread_id": 1,
+                            "sequence_no": 1,
+                            "subject": "实体测试",
+                            "author": "op",
+                            "forum_id": 25,
+                            "forum_name": "水手之家",
+                            "posted_at": 1608607942,
+                            "excerpt": "[b]bold[/b] &amp;lt;tag&amp;gt;",
+                        }
+                    ],
+                },
+            )
+        if req.url.path.endswith("/media"):
+            media_calls += 1
+            return httpx.Response(200, json={"thread_id": 999, "total_images": 0, "has_more": False, "items": []})
+        tid = int(req.url.path.rsplit("/", 1)[-1])
+        src = holed_posts if tid == 999 else (no_op_posts if tid == 101 else five_posts)
+        off = int(req.url.params.get("offset", "0"))
+        lim = int(req.url.params.get("limit", "100"))
+        batch = src[off : off + lim]
+        next_off = off + len(batch)
+        has_more = next_off < len(src)
+        return httpx.Response(
+            200,
+            json={
+                "thread": {"thread_id": tid, "subject": f"T{tid}", "author": "op"},
+                "offset": off,
+                "limit": lim,
+                "post_count": len(src),
+                "returned_post_count": len(batch),
+                "complete": not has_more,
+                "has_more": has_more,
+                "next_offset": next_off if has_more else None,
+                "posts": batch,
+            },
+        )
+
+    seen = _install_mock(handler)
+
+    # Double-deleted-hole `--floors 50` finds floor 50 accurately in <= 4 requests
+    r_hole = runner.invoke(app, ["bbs", "thread", "read", "999", "--floors", "50", "--json"])
+    assert r_hole.exit_code == 0, r_hole.output
+    assert [p["sequence_no"] for p in json.loads(r_hole.stdout)["posts"]] == [50]
+    assert len(seen) <= 4
+
+    # `--offset 2 --limit 2 --all --include-op` prepends #1 OP cleanly -> [1, 3, 4, 5]
+    r_off_all = runner.invoke(
+        app,
+        ["bbs", "thread", "read", "100", "--offset", "2", "--limit", "2", "--all", "--include-op", "--json"],
+    )
+    assert r_off_all.exit_code == 0, r_off_all.output
+    assert [p["sequence_no"] for p in json.loads(r_off_all.stdout)["posts"]] == [1, 3, 4, 5]
+
+    # Deleted #1 thread with `--floors 2-3 --include-op` must NOT duplicate floor #2
+    r_noop = runner.invoke(app, ["bbs", "thread", "read", "101", "--floors", "2-3", "--include-op", "--json"])
+    assert r_noop.exit_code == 0, r_noop.output
+    assert [p["sequence_no"] for p in json.loads(r_noop.stdout)["posts"]] == [2, 3]
+
+    # Empty filtered `--match` + `--with-attachments` makes ZERO /media HTTP requests
+    r_empty = runner.invoke(
+        app,
+        ["bbs", "thread", "read", "101", "--match", "绝对不存在的词", "--with-attachments", "--json"],
+    )
+    assert r_empty.exit_code == 0, r_empty.output
+    assert json.loads(r_empty.stdout)["posts"] == []
+    assert media_calls == 0
+
+    # `bbs search --clean -f markdown` keeps Markdown formatting & does not double-unescape HTML entities
+    r_s_md = runner.invoke(app, ["bbs", "search", "bold", "--clean", "-f", "markdown"])
+    assert r_s_md.exit_code == 0, r_s_md.output
+    assert "**bold**" in r_s_md.stdout
+    assert "&lt;tag&gt;" in r_s_md.stdout
+    assert "<tag>" not in r_s_md.stdout
+
+

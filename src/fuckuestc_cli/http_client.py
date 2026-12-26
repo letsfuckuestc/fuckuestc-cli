@@ -359,7 +359,7 @@ class RestClient:
         self._sleep_fn = sleep_fn
         self._pool_lock = threading.Lock()
         self._refresh_lock = threading.Lock()
-        self._pooled_clients: dict[tuple[bool, int], httpx.Client] = {}
+        self._pooled_clients: dict[tuple[bool, bool, float, int], httpx.Client] = {}
 
     def close(self) -> None:
         """Close all pooled HTTP clients and release underlying sockets."""
@@ -445,9 +445,14 @@ class RestClient:
         return httpx.Client(**self._build_httpx_client_kwargs(target_url, timeout=timeout))
 
     def _get_pooled_client(self, target_url: str) -> httpx.Client:
-        """Return a thread-safe Keep-Alive pooled httpx.Client keyed by loopback and transport."""
+        """Return a thread-safe Keep-Alive pooled httpx.Client keyed by proxy/timeout/transport state."""
         transport = self._effective_transport()
-        key = (is_loopback_url(target_url), id(transport) if transport is not None else 0)
+        key = (
+            is_loopback_url(target_url),
+            bool(self.no_proxy or is_no_proxy_env()),
+            float(self.timeout),
+            id(transport) if transport is not None else 0,
+        )
         with self._pool_lock:
             existing = self._pooled_clients.get(key)
             if existing is not None and not existing.is_closed:
@@ -706,12 +711,14 @@ class RestClient:
             cur_json = json_body
             cur_data = data
             cur_files = files
+            initial_origin = _origin_tuple(url)
             while resp.status_code in REDIRECT_STATUSES and hops < MAX_REDIRECT_HOPS:
                 location = resp.headers.get("Location")
                 if not location:
                     break
                 next_url = urljoin(cur_url, location)
-                if _origin_tuple(next_url) != _origin_tuple(cur_url):
+                cross_origin = _origin_tuple(next_url) != _origin_tuple(cur_url)
+                if cross_origin:
                     cur_headers = {
                         k: v
                         for k, v in cur_headers.items()
@@ -730,7 +737,7 @@ class RestClient:
                 else:
                     _rewind_files(cur_files)
 
-                if is_loopback_url(next_url) != is_loopback_url(url):
+                if _origin_tuple(next_url) != initial_origin or is_loopback_url(next_url) != is_loopback_url(url):
                     with self.new_external_http_client(target_url=next_url) as hop_client:
                         resp = self._send_with_retries(
                             hop_client,
