@@ -17,7 +17,7 @@ Provides both `fu` and `fuckuestc` entry points. Requires Python `>= 3.12`.
 uv tool install --force "git+https://github.com/letsfuckuestc/fuckuestc-cli.git"
 
 # Or pin to a specific release tag
-uv tool install --force "git+https://github.com/letsfuckuestc/fuckuestc-cli.git@v0.1.2"
+uv tool install --force "git+https://github.com/letsfuckuestc/fuckuestc-cli.git@v0.1.3"
 
 # Directly from GitHub via pipx
 pipx install "git+https://github.com/letsfuckuestc/fuckuestc-cli.git"
@@ -37,7 +37,7 @@ uv tool install --force .
 curl -fsSL https://fuckuestc.com/cli/install.sh | sh
 
 # Or install the prebuilt wheel directly via uv
-uv tool install --force https://fuckuestc.com/cli/fuckuestc_cli-0.1.2-py3-none-any.whl
+uv tool install --force https://fuckuestc.com/cli/fuckuestc_cli-0.1.3-py3-none-any.whl
 
 # Check for updates & upgrade in-place
 fu upgrade --check

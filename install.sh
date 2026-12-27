@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-FUCKUESTC_WHEEL_URL="${FUCKUESTC_WHEEL_URL:-https://fuckuestc.com/cli/fuckuestc_cli-0.1.2-py3-none-any.whl}"
+FUCKUESTC_WHEEL_URL="${FUCKUESTC_WHEEL_URL:-https://fuckuestc.com/cli/fuckuestc_cli-0.1.3-py3-none-any.whl}"
 WHEEL_BASE_URL="${FUCKUESTC_WHEEL_URL%/*}"
 WHEEL_FILENAME="${FUCKUESTC_WHEEL_URL##*/}"
 WHEEL_FILENAME="${WHEEL_FILENAME%%\?*}"
@@ -110,7 +110,7 @@ if [ ! -x "$FU_BIN" ] && command -v fu >/dev/null 2>&1; then
     FU_BIN="$(command -v fu)"
 fi
 
-VERSION_STR="$("$FU_BIN" --version 2>/dev/null || printf 'fu (fuckuestc-cli) 0.1.2')"
+VERSION_STR="$("$FU_BIN" --version 2>/dev/null || printf 'fu (fuckuestc-cli) 0.1.3')"
 
 printf '\n============================================================\n'
 printf '  Installed: %s (commands: fu, fuckuestc)\n' "$VERSION_STR"

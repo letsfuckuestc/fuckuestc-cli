@@ -1096,10 +1096,10 @@ def test_80col_cjk_table_folds_without_ellipsis_and_formats_timestamps(
 
 
 def test_parse_version_semantic_comparison() -> None:
-    assert parse_version("0.1.10") > parse_version("0.1.2")
-    assert parse_version("0.2.0") > parse_version("0.1.2")
-    assert parse_version("v0.1.2") == parse_version("0.1.2")
-    assert __version__ == "0.1.2"
+    assert parse_version("0.1.10") > parse_version("0.1.3")
+    assert parse_version("0.2.0") > parse_version("0.1.3")
+    assert parse_version("v0.1.3") == parse_version("0.1.3")
+    assert __version__ == "0.1.3"
 
 
 def test_auto_update_check_stale_vs_fresh_cache_and_silent_guards(
@@ -1169,7 +1169,7 @@ def test_auto_update_check_stale_vs_fresh_cache_and_silent_guards(
     assert cli_runner.invoke(app, ["config", "set", "auto_update_check", "true"]).exit_code == ExitCode.OK
 
     # 5) Stale cache + upstream 500 or timeout fails completely silently
-    save_update_cache({"checked_at": time.time() - 90000, "latest_version": "0.1.2"}, config_dir)
+    save_update_cache({"checked_at": time.time() - 90000, "latest_version": "0.1.3"}, config_dir)
     install_mock_transport(lambda _req: httpx.Response(500, text="Internal Server Error"))
     r_err = cli_runner.invoke(app, ["--format", "table", "config", "profile", "list"])
     assert r_err.exit_code == ExitCode.OK
@@ -1181,7 +1181,7 @@ def test_fu_upgrade_check_and_install(
     monkeypatch: pytest.MonkeyPatch,
     install_mock_transport: Callable[[Callable[[httpx.Request], httpx.Response]], httpx.MockTransport],
 ) -> None:
-    manifest_version = "0.1.2"
+    manifest_version = "0.1.3"
 
     def handler(req: httpx.Request) -> httpx.Response:
         assert req.url.path == "/cli/version.json"
@@ -1197,12 +1197,12 @@ def test_fu_upgrade_check_and_install(
 
     install_mock_transport(handler)
 
-    # 1) Already on latest version (0.1.2): --check reports update_available=False, upgrade skips uv
+    # 1) Already on latest version (0.1.3): --check reports update_available=False, upgrade skips uv
     r_chk = cli_runner.invoke(app, ["upgrade", "--check", "--json"])
     assert r_chk.exit_code == ExitCode.OK
     chk_json = json.loads(r_chk.stdout)
-    assert chk_json["current_version"] == "0.1.2"
-    assert chk_json["latest_version"] == "0.1.2"
+    assert chk_json["current_version"] == "0.1.3"
+    assert chk_json["latest_version"] == "0.1.3"
     assert chk_json["update_available"] is False
 
     r_noop = cli_runner.invoke(app, ["upgrade", "--json"])
@@ -1228,7 +1228,7 @@ def test_fu_upgrade_check_and_install(
     assert upg_json == {
         "ok": True,
         "updated": True,
-        "previous_version": "0.1.2",
+        "previous_version": "0.1.3",
         "version": "0.2.0",
         "wheel_url": "https://fuckuestc.com/cli/fuckuestc_cli-0.2.0-py3-none-any.whl",
     }
