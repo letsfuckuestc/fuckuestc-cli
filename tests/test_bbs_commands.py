@@ -1298,3 +1298,310 @@ def test_bbs_review_regressions_floors_overshoot_include_op_and_clean_markdown()
     assert "<tag>" not in r_s_md.stdout
 
 
+def test_bbs_search_native_server_group_by_exclude_and_total_estimate() -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        assert req.url.path == "/api/search"
+        off = int(req.url.params["offset"])
+        if req.url.params.get("q") == "gte_case":
+            return httpx.Response(
+                200,
+                json={
+                    "query": "gte_case",
+                    "group_by": "thread",
+                    "filters": {"exclude_forum_ids": [55, 61]},
+                    "has_more": True,
+                    "total_estimate": 50,
+                    "total_is_exact": False,
+                    "total_relation": "gte",
+                    "total_unit": "threads",
+                    "results": [
+                        {
+                            "thread_id": 501,
+                            "sequence_no": 1,
+                            "subject": "下界测试",
+                            "author": "op",
+                            "forum_id": 25,
+                            "forum_name": "水手之家",
+                            "posted_at": 1608607942,
+                            "excerpt": "正文",
+                            "match_count": 4,
+                        }
+                    ],
+                },
+            )
+        if req.url.params.get("group_by") == "thread":
+            assert req.url.params["exclude_forum_ids"] == "61,55"
+            assert req.url.params["limit"] == "2"
+            if off == 0:
+                return httpx.Response(
+                    200,
+                    json={
+                        "query": "李乐民",
+                        "group_by": "thread",
+                        "filters": {"exclude_forum_ids": [55, 61]},
+                        "has_more": True,
+                        "total_estimate": 172,
+                        "total_is_exact": True,
+                        "total_relation": "eq",
+                        "total_unit": "threads",
+                        "results": [
+                            {
+                                "thread_id": 1906725,
+                                "sequence_no": 1,
+                                "subject": "原来李乐民院士1980年代都在发trans了",
+                                "author": "op",
+                                "forum_id": 25,
+                                "forum_name": "水手之家",
+                                "posted_at": 1608607942,
+                                "excerpt": "主楼内容",
+                                "match_count": 11,
+                                "title_matched": True,
+                            },
+                            {
+                                "thread_id": 2000001,
+                                "sequence_no": 2,
+                                "subject": "通信学院老教授回忆",
+                                "author": "alumni",
+                                "forum_id": 70,
+                                "forum_name": "程序员之家",
+                                "posted_at": 1608607000,
+                                "excerpt": "正文提及李乐民",
+                                "match_count": 2,
+                                "title_matched": False,
+                            },
+                        ],
+                    },
+                )
+            assert off == 2
+            return httpx.Response(
+                200,
+                json={
+                    "query": "李乐民",
+                    "group_by": "thread",
+                    "filters": {"exclude_forum_ids": [55, 61]},
+                    "has_more": False,
+                    "total_estimate": 3,
+                    "total_is_exact": True,
+                    "total_relation": "eq",
+                    "total_unit": "threads",
+                    "results": [
+                        {
+                            "thread_id": 2000002,
+                            "sequence_no": 1,
+                            "subject": "第三帖",
+                            "author": "u3",
+                            "forum_id": 25,
+                            "forum_name": "水手之家",
+                            "posted_at": 1608606000,
+                            "excerpt": "李乐民",
+                            "match_count": 1,
+                        }
+                    ],
+                },
+            )
+        # `--per-thread 2` omits `group_by` so server returns raw posts while STILL natively excluding forums
+        assert "group_by" not in req.url.params
+        assert req.url.params["exclude_forum_ids"] == "61"
+        return httpx.Response(
+            200,
+            json={
+                "query": "李乐民",
+                "group_by": "none",
+                "filters": {"exclude_forum_ids": [61]},
+                "has_more": False,
+                "results": [
+                    {
+                        "thread_id": 1906725,
+                        "sequence_no": 1,
+                        "subject": "李乐民",
+                        "author": "op",
+                        "forum_id": 25,
+                        "posted_at": 1608607942,
+                        "excerpt": "主楼李乐民",
+                        "title_matched": True,
+                    },
+                    {
+                        "thread_id": 1906725,
+                        "sequence_no": 2,
+                        "subject": "李乐民",
+                        "author": "r2",
+                        "forum_id": 25,
+                        "posted_at": 1608608000,
+                        "excerpt": "二楼李乐民",
+                        "title_matched": True,
+                    },
+                ],
+            },
+        )
+
+    seen = _install_mock(handler)
+
+    # 1. Single-page native server group_by=thread + exclude_forum_ids -> EXACTLY 1 request, no over-fetch!
+    r1 = runner.invoke(
+        app,
+        [
+            "bbs",
+            "search",
+            "李乐民",
+            "--group-by",
+            "thread",
+            "--exclude-forum-id",
+            "61,55",
+            "--limit",
+            "2",
+            "--json",
+        ],
+    )
+    assert r1.exit_code == 0, r1.output
+    assert len(seen) == 1
+    d1 = json.loads(r1.stdout)
+    assert d1["group_by"] == "thread"
+    assert d1["grouped_by"] == "thread"
+    assert d1["unique_threads"] == 2
+    assert d1["total_estimate"] == 172
+    assert d1["total_is_exact"] is True
+    assert d1["total_relation"] == "eq"
+    assert d1["total_unit"] == "threads"
+    assert d1["total"] == 172
+    assert d1["results"][0]["thread_hit_count"] == 11
+    assert d1["results"][1]["thread_hit_count"] == 2
+
+    # 2. Markdown renders honest total ratio `(2 / 172 threads)` and `(1 / ≥50 threads)`
+    r_md = runner.invoke(
+        app,
+        ["bbs", "search", "李乐民", "--group-by", "thread", "--exclude-forum-id", "61,55", "--limit", "2", "-f", "markdown"],
+    )
+    assert r_md.exit_code == 0, r_md.output
+    assert "(2 / 172 threads)" in r_md.stdout
+    assert "Hits: 11" in r_md.stdout
+
+    r_gte_md = runner.invoke(
+        app,
+        ["bbs", "search", "gte_case", "--group-by", "thread", "--exclude-forum-id", "61,55", "--limit", "2", "-f", "markdown"],
+    )
+    assert r_gte_md.exit_code == 0, r_gte_md.output
+    assert "(1 / ≥50 threads)" in r_gte_md.stdout
+
+    # 3. `--all` paginates cleanly with exact limit on native path
+    before = len(seen)
+    r_all = runner.invoke(
+        app,
+        ["bbs", "search", "李乐民", "--group-by", "thread", "--exclude-forum-id", "61,55", "--limit", "2", "--all", "--json"],
+    )
+    assert r_all.exit_code == 0, r_all.output
+    assert len(seen) - before == 2
+    d_all = json.loads(r_all.stdout)
+    assert [r["thread_id"] for r in d_all["results"]] == [1906725, 2000001, 2000002]
+    assert d_all["has_more"] is False
+
+    # 4. `--per-thread 2` omits `group_by` while still passing native `exclude_forum_ids`,
+    # strips untransformed server stats, and never labels multi-floor rows as `threads` in markdown
+    r_pt2 = runner.invoke(
+        app,
+        ["bbs", "search", "李乐民", "--group-by", "thread", "--per-thread", "2", "--exclude-forum-id", "61", "--json"],
+    )
+    assert r_pt2.exit_code == 0, r_pt2.output
+    d_pt2 = json.loads(r_pt2.stdout)
+    assert [r["sequence_no"] for r in d_pt2["results"]] == [1, 2]
+    assert d_pt2["group_by"] == "thread"
+    assert "total_estimate" not in d_pt2
+    assert "filtered_out_count" not in d_pt2
+
+    r_pt2_md = runner.invoke(
+        app,
+        ["bbs", "search", "李乐民", "--group-by", "thread", "--per-thread", "2", "--exclude-forum-id", "61", "-f", "markdown"],
+    )
+    assert r_pt2_md.exit_code == 0, r_pt2_md.output
+    assert "threads)" not in r_pt2_md.stdout
+    assert "(2 / 2 posts)" in r_pt2_md.stdout
+
+
+def test_bbs_search_native_detection_edge_cases_partial_exclude_and_empty_tail() -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        q = req.url.params.get("q", "")
+        off = int(req.url.params.get("offset", "0"))
+        # Case A: server echoes explicit group_by="none" AND only partial exclude_forum_ids=[61]
+        if q == "edge_partial":
+            return httpx.Response(
+                200,
+                json={
+                    "query": q,
+                    "group_by": "none",
+                    "filters": {"exclude_forum_ids": [61]},
+                    "has_more": False,
+                    "total_estimate": 99,
+                    "total_is_exact": True,
+                    "total_relation": "eq",
+                    "total_unit": "posts",
+                    "results": [
+                        {"thread_id": 10, "sequence_no": 1, "subject": "A", "forum_id": 25, "posted_at": 1000, "excerpt": "ok"},
+                        {"thread_id": 10, "sequence_no": 2, "subject": "A", "forum_id": 25, "posted_at": 1100, "excerpt": "dup"},
+                        {"thread_id": 11, "sequence_no": 1, "subject": "B", "forum_id": 55, "posted_at": 1200, "excerpt": "noise"},
+                    ],
+                },
+            )
+        # Case B: native `--all` with exact page boundary empty tail page & gte lower-bound clamping
+        if q == "empty_tail":
+            if off == 0:
+                return httpx.Response(
+                    200,
+                    json={
+                        "query": q,
+                        "group_by": "thread",
+                        "filters": {"exclude_forum_ids": []},
+                        "has_more": True,
+                        "total_estimate": 2,
+                        "total_is_exact": False,
+                        "total_relation": "gte",
+                        "total_unit": "threads",
+                        "results": [
+                            {"thread_id": 1, "sequence_no": 1, "subject": "T1", "forum_id": 25, "posted_at": 1000, "excerpt": "e1", "match_count": 2},
+                            {"thread_id": 2, "sequence_no": 1, "subject": "T2", "forum_id": 25, "posted_at": 900, "excerpt": "e2", "match_count": 1},
+                        ],
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "query": q,
+                    "group_by": "thread",
+                    "filters": {"exclude_forum_ids": []},
+                    "has_more": False,
+                    "total_estimate": 2,
+                    "total_is_exact": True,
+                    "total_relation": "eq",
+                    "total_unit": "threads",
+                    "results": [],
+                },
+            )
+        raise AssertionError(f"Unexpected query: {q}")
+
+    _install_mock(handler)
+
+    # Partial exclude_forum_ids=[61] when requesting 61,55 + explicit group_by="none" MUST fall back cleanly!
+    r_a = runner.invoke(
+        app,
+        ["bbs", "search", "edge_partial", "--sort", "relevance", "--group-by", "thread", "--exclude-forum-id", "61,55", "--json"],
+    )
+    assert r_a.exit_code == 0, r_a.output
+    da = json.loads(r_a.stdout)
+    assert [r["thread_id"] for r in da["results"]] == [10]
+    assert da["unique_threads"] == 1
+    assert da["filtered_out_count"] == 1
+    assert da["group_by"] == "thread"
+    assert "total_estimate" not in da
+
+    # Empty tail page preserves exact tail metadata (`total_is_exact=True`, `total=2`)
+    r_b = runner.invoke(
+        app,
+        ["bbs", "search", "empty_tail", "--group-by", "thread", "--limit", "2", "--all", "--json"],
+    )
+    assert r_b.exit_code == 0, r_b.output
+    db = json.loads(r_b.stdout)
+    assert [r["thread_id"] for r in db["results"]] == [1, 2]
+    assert db["total_is_exact"] is True
+    assert db["total"] == 2
+
+
+
+

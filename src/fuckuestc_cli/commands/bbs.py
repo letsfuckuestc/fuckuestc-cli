@@ -505,15 +505,31 @@ def _enrich_search_result_item(item: dict[str, Any], *, clean: bool) -> dict[str
     return out
 
 
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
 def _render_search_markdown(
     results: Sequence[dict[str, Any]],
     *,
     query: str = "",
     raw: bool = False,
     grouped: bool = False,
+    total_estimate: int | None = None,
+    total_relation: str | None = None,
+    total_unit: str | None = None,
 ) -> str:
     heading = f"# BBS Search Results: {query}" if query else "# BBS Search Results"
-    lines = [f"{heading} ({len(results)})", ""]
+    count_label = str(len(results))
+    if _is_strict_int(total_estimate) and total_estimate >= 0:
+        unit_suffix = f" {total_unit}" if total_unit else ""
+        if total_relation == "eq":
+            count_label = f"{len(results)} / {total_estimate}{unit_suffix}"
+        elif total_relation == "gte":
+            count_label = f"{len(results)} / ≥{total_estimate}{unit_suffix}"
+        elif total_relation == "approx":
+            count_label = f"{len(results)} / ~{total_estimate}{unit_suffix}"
+    lines = [f"{heading} ({count_label})", ""]
     if not results:
         lines.append("_No matching posts or threads._")
         return "\n".join(lines) + "\n"
@@ -1715,7 +1731,7 @@ def bbs_search(
                        forum:<fid>, topic:<tid>, after:YYYY-MM-DD|7d,
                        before:YYYY-MM-DD|30d, has:images, has:attachments
 
-    Tip: Use --sort relevance for server-side per-thread deduplication (1 hit/thread + match_count), or combine --sort newest/oldest/hot with --group-by thread.
+    Tip: --group-by thread (with --per-thread 1) and --exclude-forum-id run natively on the server (with automatic client fallback for older servers). Use --sort relevance for relevance-ranked thread deduplication.
     """
     cli_ctx = get_context(ctx)
     norm_scope = scope.strip().lower()
@@ -1771,6 +1787,9 @@ def bbs_search(
             ExitCode.USAGE,
         )
 
+    grouped = norm_group_by == "thread"
+    send_server_group_by = grouped and per_thread == 1
+
     def _build_params(cur_offset: int, req_limit: int) -> dict[str, Any]:
         p: dict[str, Any] = {
             "scope": norm_scope,
@@ -1786,6 +1805,10 @@ def bbs_search(
             p["author_id"] = author_id
         if forum_id is not None:
             p["forum_id"] = forum_id
+        if excluded_fids_list:
+            p["exclude_forum_ids"] = ",".join(str(fid) for fid in excluded_fids_list)
+        if send_server_group_by:
+            p["group_by"] = "thread"
         if thread_id is not None:
             p["thread_id"] = thread_id
         if after and after.strip():
@@ -1797,16 +1820,6 @@ def bbs_search(
         if has_attachments:
             p["has_attachments"] = "1"
         return p
-
-    grouped = norm_group_by == "thread"
-    needs_client_transform = grouped or bool(excluded_fids)
-    server_already_collapsed = (
-        grouped
-        and norm_sort == "relevance"
-        and bool(clean_query)
-        and per_thread == 1
-        and not excluded_fids
-    )
 
     columns: tuple[tuple[str, str], ...] = (
         (
@@ -1831,12 +1844,36 @@ def bbs_search(
 
     def _emit_search_payload(payload_obj: Any, raw_rows: list[dict[str, Any]]) -> None:
         enriched_rows = [_enrich_search_result_item(r, clean=clean) for r in raw_rows]
+        total_est: int | None = None
+        total_rel: str | None = None
+        total_unit: str | None = None
         if isinstance(payload_obj, dict):
             final_payload: Any = {**payload_obj, "results": enriched_rows, "returned_count": len(enriched_rows)}
+            if _is_strict_int(payload_obj.get("total_estimate")):
+                total_est = int(payload_obj["total_estimate"])
+                total_rel = str(payload_obj.get("total_relation") or "")
+                total_unit = str(payload_obj.get("total_unit") or "") or None
+            elif _is_strict_int(payload_obj.get("total")):
+                total_est = int(payload_obj["total"])
+                total_rel = "eq"
+                if (grouped and per_thread == 1) or (norm_scope == "title" and not grouped):
+                    total_unit = "threads"
+                elif grouped and per_thread > 1:
+                    total_unit = "posts"
+                else:
+                    total_unit = None
         else:
             final_payload = payload_obj
         # Render markdown from raw_rows so --clean + -f markdown never double-unescapes or strips Markdown formatting
-        md_text = _render_search_markdown(raw_rows, query=clean_query, raw=raw, grouped=grouped)
+        md_text = _render_search_markdown(
+            raw_rows,
+            query=clean_query,
+            raw=raw,
+            grouped=grouped,
+            total_estimate=total_est,
+            total_relation=total_rel,
+            total_unit=total_unit,
+        )
         table_rows = [
             {
                 **row,
@@ -1856,19 +1893,73 @@ def bbs_search(
             markdown_text=md_text,
         )
 
-    if not needs_client_transform:
-        first_page = cli_ctx.request_json("bbs", "GET", "/api/search", params=_build_params(offset, limit))
-        _check_not_incomplete(first_page, context_label="Search")
+    def _attach_native_total(payload: dict[str, Any], results: Sequence[dict[str, Any]]) -> None:
+        min_obs = offset + len(results) if results else 0
+        if payload.get("total_relation") == "gte" and _is_strict_int(payload.get("total_estimate")):
+            payload["total_estimate"] = max(int(payload["total_estimate"]), min_obs)
+        if payload.get("total_is_exact") is True and _is_strict_int(payload.get("total_estimate")):
+            payload["total"] = int(payload["total_estimate"])
+        elif (
+            not payload.get("has_more")
+            and (results or offset == 0)
+            and payload.get("total_relation") not in ("gte", "approx", "unknown")
+        ):
+            payload["total"] = offset + len(results)
 
-        if not all_pages or not isinstance(first_page, dict):
-            results = list(first_page.get("results") or []) if isinstance(first_page, dict) else []
-            payload = dict(first_page) if isinstance(first_page, dict) else first_page
-            if isinstance(payload, dict) and not payload.get("has_more"):
-                payload["total"] = offset + len(results)
-            _emit_search_payload(payload, results)
+    # First probe request: exact limit when server can natively satisfy group_by & exclude_forum_ids
+    can_try_native = (not grouped) or send_server_group_by
+    first_req_limit = limit if can_try_native else min(100, max(limit * 4, 50))
+    first_page = cli_ctx.request_json("bbs", "GET", "/api/search", params=_build_params(offset, first_req_limit))
+    _check_not_incomplete(first_page, context_label="Search")
+
+    if not isinstance(first_page, dict):
+        _emit_search_payload(first_page, [])
+        return
+
+    server_filters = first_page.get("filters") if isinstance(first_page.get("filters"), dict) else {}
+    raw_srv_excl = server_filters.get("exclude_forum_ids")
+    srv_excl_set = {x for x in raw_srv_excl if _is_strict_int(x)} if isinstance(raw_srv_excl, list) else set()
+    server_handled_exclude = (not excluded_fids) or excluded_fids.issubset(srv_excl_set)
+
+    first_results = list(first_page.get("results") or [])
+    first_tids = [r.get("thread_id") for r in first_results if r.get("thread_id") is not None]
+    has_dup_tids = len(first_tids) != len(set(first_tids))
+    if not grouped:
+        server_handled_group = True
+    elif not send_server_group_by:
+        server_handled_group = False
+    elif "group_by" in first_page:
+        server_handled_group = (first_page.get("group_by") == "thread") and not has_dup_tids
+    else:
+        has_inline_scope = bool(re.search(r"(?:^|\s)in:\S+", clean_query, re.IGNORECASE))
+        has_pos_terms = bool(_extract_positive_search_terms(clean_query))
+        server_handled_group = (
+            not has_dup_tids
+            and not has_inline_scope
+            and ((norm_sort == "relevance" and has_pos_terms) or norm_scope == "title")
+        )
+
+    # Fast native path: server handled both grouping and forum exclusion natively (zero client over-fetch!)
+    if server_handled_exclude and server_handled_group:
+        if not all_pages:
+            raw_results = list(first_results)
+            if grouped:
+                raw_results = [
+                    {**item, "thread_hit_count": max(1, int(item.get("match_count") or 1))}
+                    for item in raw_results
+                ]
+            payload = dict(first_page)
+            if grouped:
+                payload["grouped_by"] = "thread"
+                payload["per_thread"] = 1
+                payload["unique_threads"] = len(raw_results)
+            if excluded_fids_list:
+                payload["excluded_forum_ids"] = excluded_fids_list
+            _attach_native_total(payload, raw_results)
+            _emit_search_payload(payload, raw_results)
             return
 
-        all_results: list[dict[str, Any]] = list(first_page.get("results") or [])
+        all_results: list[dict[str, Any]] = list(first_results)
         last_page = first_page
         cur_offset = offset + len(all_results)
 
@@ -1879,25 +1970,42 @@ def bbs_search(
                 break
             batch = list(next_page.get("results") or [])
             if not batch:
+                if next_page.get("has_more") is False:
+                    last_page = next_page
                 break
             all_results.extend(batch)
             cur_offset += len(batch)
             last_page = next_page
 
+        if grouped:
+            all_results = [
+                {**item, "thread_hit_count": max(1, int(item.get("match_count") or 1))}
+                for item in all_results
+            ]
         merged = {
             **last_page,
             "offset": offset,
             "limit": limit,
             "has_more": False,
-            "total": offset + len(all_results),
             "results": all_results,
         }
+        if not _is_strict_int(merged.get("total_estimate")) and _is_strict_int(first_page.get("total_estimate")):
+            for k_stat in ("total_estimate", "total_is_exact", "total_relation", "total_unit"):
+                if k_stat in first_page:
+                    merged[k_stat] = first_page[k_stat]
+        if grouped:
+            merged["grouped_by"] = "thread"
+            merged["per_thread"] = 1
+            merged["unique_threads"] = len(all_results)
+        if excluded_fids_list:
+            merged["excluded_forum_ids"] = excluded_fids_list
+        _attach_native_total(merged, all_results)
         _emit_search_payload(merged, all_results)
         return
 
-    # Client-side grouping (--group-by thread) and/or --exclude-forum-id with bounded over-fetching
-    batch_limit = limit if server_already_collapsed else min(100, max(limit * 4, 50))
-    max_pages = None if all_pages else (1 if server_already_collapsed else _SEARCH_GROUP_MAX_PAGES)
+    # Fallback client-side grouping (--per-thread > 1 or legacy server without native group_by / exclude_forum_ids)
+    batch_limit = min(100, max(limit * 4, 50))
+    max_pages = None if all_pages else _SEARCH_GROUP_MAX_PAGES
     positive_terms = _extract_positive_search_terms(clean_query)
 
     cur_offset = offset
@@ -1911,11 +2019,16 @@ def bbs_search(
     thread_groups: dict[int, list[dict[str, Any]]] = {}
     kept_flat: list[dict[str, Any]] = []
 
+    pending_page: dict[str, Any] | None = first_page
     while True:
-        page_data = cli_ctx.request_json("bbs", "GET", "/api/search", params=_build_params(cur_offset, batch_limit))
-        _check_not_incomplete(page_data, context_label="Search")
-        if not isinstance(page_data, dict):
-            break
+        if pending_page is not None:
+            page_data = pending_page
+            pending_page = None
+        else:
+            page_data = cli_ctx.request_json("bbs", "GET", "/api/search", params=_build_params(cur_offset, batch_limit))
+            _check_not_incomplete(page_data, context_label="Search")
+            if not isinstance(page_data, dict):
+                break
         last_page_obj = page_data
         batch = list(page_data.get("results") or [])
         pages_fetched += 1
@@ -1925,7 +2038,7 @@ def bbs_search(
 
         for item in batch:
             item_fid = item.get("forum_id")
-            if excluded_fids and isinstance(item_fid, int) and item_fid in excluded_fids:
+            if not server_handled_exclude and excluded_fids and isinstance(item_fid, int) and item_fid in excluded_fids:
                 filtered_out_count += 1
                 continue
             if grouped:
@@ -1972,8 +2085,14 @@ def bbs_search(
         unique_threads = len({r.get("thread_id") for r in final_rows if r.get("thread_id") is not None})
         effective_has_more = backend_has_more or truncated_local
 
+    # Strip raw untransformed server total/group metadata when client transformed results
+    base_fallback = {
+        k: v
+        for k, v in last_page_obj.items()
+        if k not in ("total", "total_estimate", "total_is_exact", "total_relation", "total_unit", "group_by")
+    }
     merged_payload: dict[str, Any] = {
-        **last_page_obj,
+        **base_fallback,
         "offset": offset,
         "limit": limit,
         "has_more": False if all_pages else effective_has_more,
@@ -1981,14 +2100,21 @@ def bbs_search(
         "results": final_rows,
     }
     if grouped:
+        merged_payload["group_by"] = "thread"
         merged_payload["grouped_by"] = "thread"
         merged_payload["per_thread"] = per_thread
         merged_payload["unique_threads"] = unique_threads
         merged_payload["group_scan_capped"] = scan_capped
     if excluded_fids_list:
         merged_payload["excluded_forum_ids"] = excluded_fids_list
-        merged_payload["filtered_out_count"] = filtered_out_count
-    if not backend_has_more and not truncated_local and offset == 0:
+        if not server_handled_exclude:
+            merged_payload["filtered_out_count"] = filtered_out_count
+    if (
+        not backend_has_more
+        and not truncated_local
+        and offset == 0
+        and last_page_obj.get("total_relation") not in ("gte", "approx")
+    ):
         merged_payload["total"] = len(final_rows)
 
     _emit_search_payload(merged_payload, final_rows)
