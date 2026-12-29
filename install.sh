@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-FUCKUESTC_WHEEL_URL="${FUCKUESTC_WHEEL_URL:-https://fuckuestc.com/cli/fuckuestc_cli-0.1.3-py3-none-any.whl}"
+FUCKUESTC_WHEEL_URL="${FUCKUESTC_WHEEL_URL:-https://fuckuestc.com/cli/fuckuestc_cli-0.2.0-py3-none-any.whl}"
 WHEEL_BASE_URL="${FUCKUESTC_WHEEL_URL%/*}"
 WHEEL_FILENAME="${FUCKUESTC_WHEEL_URL##*/}"
 WHEEL_FILENAME="${WHEEL_FILENAME%%\?*}"

@@ -1096,10 +1096,10 @@ def test_80col_cjk_table_folds_without_ellipsis_and_formats_timestamps(
 
 
 def test_parse_version_semantic_comparison() -> None:
-    assert parse_version("0.1.10") > parse_version("0.1.3")
-    assert parse_version("0.2.0") > parse_version("0.1.3")
-    assert parse_version("v0.1.3") == parse_version("0.1.3")
-    assert __version__ == "0.1.3"
+    assert parse_version("0.2.10") > parse_version("0.2.0")
+    assert parse_version("0.3.0") > parse_version("0.2.0")
+    assert parse_version("v0.2.0") == parse_version("0.2.0")
+    assert __version__ == "0.2.0"
 
 
 def test_auto_update_check_stale_vs_fresh_cache_and_silent_guards(
@@ -1118,8 +1118,8 @@ def test_auto_update_check_stale_vs_fresh_cache_and_silent_guards(
             return httpx.Response(
                 200,
                 json={
-                    "version": "0.2.0",
-                    "wheel_url": "https://fuckuestc.com/cli/fuckuestc_cli-0.2.0-py3-none-any.whl",
+                    "version": "0.3.0",
+                    "wheel_url": "https://fuckuestc.com/cli/fuckuestc_cli-0.3.0-py3-none-any.whl",
                     "install_script_url": "https://fuckuestc.com/cli/install.sh",
                     "sha256": "deadbeef" * 8,
                 },
@@ -1136,14 +1136,14 @@ def test_auto_update_check_stale_vs_fresh_cache_and_silent_guards(
     cache_file = config_dir / "update_check.json"
     assert cache_file.is_file()
     assert stat.S_IMODE(cache_file.stat().st_mode) == 0o600
-    assert "发现新版本 v0.2.0" in _combined_err(r1)
+    assert "发现新版本 v0.3.0" in _combined_err(r1)
     assert "fu upgrade" in _combined_err(r1)
 
     # 2) Fresh cache (< 6h): makes ZERO HTTP requests and still notifies on stderr!
     r2 = cli_runner.invoke(app, ["--format", "table", "config", "profile", "list"])
     assert r2.exit_code == ExitCode.OK
     assert version_hits == 1
-    assert "发现新版本 v0.2.0" in _combined_err(r2)
+    assert "发现新版本 v0.3.0" in _combined_err(r2)
 
     # 3) `--json`, `--quiet`, and `FUCKUESTC_NO_UPDATE_CHECK=1` emit ZERO update notice!
     r_json = cli_runner.invoke(app, ["--json", "config", "profile", "list"])
@@ -1169,7 +1169,7 @@ def test_auto_update_check_stale_vs_fresh_cache_and_silent_guards(
     assert cli_runner.invoke(app, ["config", "set", "auto_update_check", "true"]).exit_code == ExitCode.OK
 
     # 5) Stale cache + upstream 500 or timeout fails completely silently
-    save_update_cache({"checked_at": time.time() - 90000, "latest_version": "0.1.3"}, config_dir)
+    save_update_cache({"checked_at": time.time() - 90000, "latest_version": "0.2.0"}, config_dir)
     install_mock_transport(lambda _req: httpx.Response(500, text="Internal Server Error"))
     r_err = cli_runner.invoke(app, ["--format", "table", "config", "profile", "list"])
     assert r_err.exit_code == ExitCode.OK
@@ -1181,8 +1181,8 @@ def test_fu_upgrade_check_and_install(
     monkeypatch: pytest.MonkeyPatch,
     install_mock_transport: Callable[[Callable[[httpx.Request], httpx.Response]], httpx.MockTransport],
 ) -> None:
-    manifest_version = "0.1.3"
-    wheel_bytes = b"PK\x03\x04fake-verified-wheel-bytes-0.2.0"
+    manifest_version = "0.2.0"
+    wheel_bytes = b"PK\x03\x04fake-verified-wheel-bytes-0.3.0"
     wheel_sha256 = hashlib.sha256(wheel_bytes).hexdigest()
     manifest_sha256: str | None = wheel_sha256
     wheel_downloads = 0
@@ -1205,12 +1205,12 @@ def test_fu_upgrade_check_and_install(
 
     install_mock_transport(handler)
 
-    # 1) Already on latest version (0.1.3): --check reports update_available=False, upgrade skips uv
+    # 1) Already on latest version (0.2.0): --check reports update_available=False, upgrade skips uv
     r_chk = cli_runner.invoke(app, ["upgrade", "--check", "--json"])
     assert r_chk.exit_code == ExitCode.OK
     chk_json = json.loads(r_chk.stdout)
-    assert chk_json["current_version"] == "0.1.3"
-    assert chk_json["latest_version"] == "0.1.3"
+    assert chk_json["current_version"] == "0.2.0"
+    assert chk_json["latest_version"] == "0.2.0"
     assert chk_json["update_available"] is False
     assert chk_json["sha256"] == wheel_sha256
 
@@ -1220,8 +1220,8 @@ def test_fu_upgrade_check_and_install(
     assert noop_json["updated"] is False
     assert noop_json["message"] == "当前已是最新版本"
 
-    # 2) Newer version available (0.2.0): downloads wheel, verifies SHA-256, and invokes uv on verified local file
-    manifest_version = "0.2.0"
+    # 2) Newer version available (0.3.0): downloads wheel, verifies SHA-256, and invokes uv on verified local file
+    manifest_version = "0.3.0"
     recorded_cmds: list[list[str]] = []
     seen_local_bytes: list[bytes] = []
 
@@ -1229,9 +1229,9 @@ def test_fu_upgrade_check_and_install(
         recorded_cmds.append(list(cmd))
         local_wheel = Path(cmd[-1])
         assert local_wheel.is_file()
-        assert local_wheel.name == "fuckuestc_cli-0.2.0-py3-none-any.whl"
+        assert local_wheel.name == "fuckuestc_cli-0.3.0-py3-none-any.whl"
         seen_local_bytes.append(local_wheel.read_bytes())
-        return subprocess.CompletedProcess(cmd, 0, stdout="Installed fuckuestc-cli 0.2.0", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="Installed fuckuestc-cli 0.3.0", stderr="")
 
     monkeypatch.setattr("fuckuestc_cli.updater.find_uv_binary", lambda: "/usr/local/bin/uv")
     monkeypatch.setattr("fuckuestc_cli.updater.subprocess.run", fake_subprocess_run)
@@ -1242,9 +1242,9 @@ def test_fu_upgrade_check_and_install(
     assert upg_json == {
         "ok": True,
         "updated": True,
-        "previous_version": "0.1.3",
-        "version": "0.2.0",
-        "wheel_url": "https://fuckuestc.com/cli/fuckuestc_cli-0.2.0-py3-none-any.whl",
+        "previous_version": "0.2.0",
+        "version": "0.3.0",
+        "wheel_url": "https://fuckuestc.com/cli/fuckuestc_cli-0.3.0-py3-none-any.whl",
         "sha256": wheel_sha256,
     }
     assert wheel_downloads == 1

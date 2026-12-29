@@ -439,8 +439,8 @@ func TestUpgradeSHA256VerificationFailClosed(t *testing.T) {
 		if r.URL.Path == "/cli/version.json" {
 			w.Header().Set("Content-Type", "application/json")
 			resp := map[string]any{
-				"version":            "0.2.0",
-				"wheel_url":          "http://" + r.Host + "/cli/fuckuestc_cli-0.2.0-py3-none-any.whl",
+				"version":            "0.3.0",
+				"wheel_url":          "http://" + r.Host + "/cli/fuckuestc_cli-0.3.0-py3-none-any.whl",
 				"install_script_url": "http://" + r.Host + "/cli/install.sh",
 			}
 			if manifestSHA != "" {

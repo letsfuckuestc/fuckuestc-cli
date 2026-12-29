@@ -6,18 +6,37 @@
 - **`bbs.fuckuestc.com`** — Campus BBS archive browsing, search, thread reading, attachment/media downloads, bookmarks, and read progress.
 - **`fuckuestc.com`** — Campus Wiki reader, bookmarks, and `wiki_admin` content/taxonomy/media/import management.
 
-Provides both `fu` and `fuckuestc` entry points. Requires Python `>= 3.12`.
+Provides both `fu` and `fuckuestc` entry points. Ships as both a **zero-dependency static Go binary** (`~2.5 ms` cold start, full 86-command parity) and a Python `>= 3.12` package.
 
 ## Installation
 
-### Install from source
+### Prebuilt Static Go Binary (Recommended, Zero Dependencies)
+
+Download the prebuilt static binary for your platform from [GitHub Releases (`v0.2.0`)](https://github.com/letsfuckuestc/fuckuestc-cli/releases/tag/v0.2.0) and verify against `SHA256SUMS`:
+
+```bash
+# Example for Linux x86_64
+curl -fsSLO https://github.com/letsfuckuestc/fuckuestc-cli/releases/download/v0.2.0/fu-v0.2.0-linux-amd64
+curl -fsSLO https://github.com/letsfuckuestc/fuckuestc-cli/releases/download/v0.2.0/SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS
+install -m 0755 fu-v0.2.0-linux-amd64 ~/.local/bin/fu
+ln -sf fu ~/.local/bin/fuckuestc
+```
+
+Or build from source with Go 1.24+:
+
+```bash
+cd go && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ~/.local/bin/fu ./cmd/fu
+```
+
+### Install Python Package from Source
 
 ```bash
 # Directly from GitHub via uv
 uv tool install --force "git+https://github.com/letsfuckuestc/fuckuestc-cli.git"
 
 # Or pin to a specific release tag
-uv tool install --force "git+https://github.com/letsfuckuestc/fuckuestc-cli.git@v0.1.3"
+uv tool install --force "git+https://github.com/letsfuckuestc/fuckuestc-cli.git@v0.2.0"
 
 # Directly from GitHub via pipx
 pipx install "git+https://github.com/letsfuckuestc/fuckuestc-cli.git"
@@ -37,7 +56,7 @@ uv tool install --force .
 curl -fsSL https://fuckuestc.com/cli/install.sh | sh
 
 # Or install the prebuilt wheel directly via uv
-uv tool install --force https://fuckuestc.com/cli/fuckuestc_cli-0.1.3-py3-none-any.whl
+uv tool install --force https://fuckuestc.com/cli/fuckuestc_cli-0.2.0-py3-none-any.whl
 
 # Check for updates & upgrade in-place
 fu upgrade --check

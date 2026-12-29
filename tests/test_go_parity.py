@@ -327,8 +327,8 @@ class _ParityMockServer:
                 # CLI updater manifest
                 if method == "GET" and path == "/cli/version.json":
                     m: dict[str, Any] = {
-                        "version": "0.2.0",
-                        "wheel_url": f"http://{self.headers['Host']}/cli/fuckuestc_cli-0.2.0-py3-none-any.whl",
+                        "version": "0.3.0",
+                        "wheel_url": f"http://{self.headers['Host']}/cli/fuckuestc_cli-0.3.0-py3-none-any.whl",
                         "install_script_url": f"http://{self.headers['Host']}/cli/install.sh",
                     }
                     if parent.manifest_sha256 is not None:
@@ -414,7 +414,7 @@ def test_python_vs_go_100_percent_contract_parity(tmp_path: Path, parity_server:
     for exe in (PYTHON_BIN, go_bin):
         r = _run_bin(exe, ["--version"], env=make_env(tmp_path / "ver"))
         assert r.returncode == 0
-        assert r.stdout.strip() == "fu (fuckuestc-cli) 0.1.3"
+        assert r.stdout.strip() == "fu (fuckuestc-cli) 0.2.0"
 
     # 2. Core health, config, auth, admin
     assert_json_parity(["bbs", "health", "--json"])
