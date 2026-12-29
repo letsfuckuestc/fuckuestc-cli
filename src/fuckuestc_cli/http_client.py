@@ -17,7 +17,7 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 
 from . import __version__
-from .config import ProfileConfig
+from .config import ProfileConfig, is_no_proxy_env
 from .credentials import (
     StoredCredentials,
     redact_headers,
@@ -66,12 +66,6 @@ _PROXY_ENV_KEYS = (
     "HTTP_PROXY",
     "http_proxy",
 )
-
-
-def is_no_proxy_env() -> bool:
-    """Return True when FUCKUESTC_NO_PROXY disables environment proxy usage."""
-    val = os.environ.get("FUCKUESTC_NO_PROXY", "").strip().lower()
-    return val in ("1", "true", "yes", "on")
 
 
 def is_loopback_url(url: str | None) -> bool:

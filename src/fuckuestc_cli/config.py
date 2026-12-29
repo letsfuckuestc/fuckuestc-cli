@@ -21,6 +21,12 @@ VALID_FORMATS = ("auto", "table", "json", "jsonl", "markdown", "plain")
 PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
+def is_no_proxy_env() -> bool:
+    """Return True when FUCKUESTC_NO_PROXY disables environment proxy usage."""
+    val = os.environ.get("FUCKUESTC_NO_PROXY", "").strip().lower()
+    return val in ("1", "true", "yes", "on")
+
+
 def validate_profile_name(name: str) -> str:
     """Validate profile name to prevent path traversal or TOML key ambiguity."""
     cleaned = (name or "").strip()

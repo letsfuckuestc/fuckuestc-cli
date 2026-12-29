@@ -32,8 +32,8 @@ dev = [
 ]
 
 [project.scripts]
-fuckuestc = "fuckuestc_cli.main:run"
-fu = "fuckuestc_cli.main:run"
+fuckuestc = "fuckuestc_cli._entry:run"
+fu = "fuckuestc_cli._entry:run"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/fuckuestc_cli"]

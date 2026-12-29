@@ -7,15 +7,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 import sys
 import threading
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-import httpx
 import typer
 
-from .config import AppConfig, ProfileConfig, load_config, resolve_effective_profile
+from .config import AppConfig, ProfileConfig, is_no_proxy_env, load_config, resolve_effective_profile
 from .errors import CliError, ExitCode
-from .http_client import RestClient, ServiceName, is_no_proxy_env
 from .output import emit_output, resolve_output_format
+
+if TYPE_CHECKING:
+    import httpx
+    from .http_client import RestClient, ServiceName
 
 
 @dataclass
@@ -46,6 +48,8 @@ class CliContext:
         if self._client is None:
             with self._client_lock:
                 if self._client is None:
+                    from .http_client import RestClient
+
                     self._client = RestClient(
                         profile_name=self.profile_name,
                         profile=self.profile,

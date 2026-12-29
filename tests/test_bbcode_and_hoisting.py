@@ -305,3 +305,30 @@ def test_rest_client_reuses_pooled_client_and_serializes_concurrent_401_refresh(
     finally:
         client.close()
         assert c1.is_closed
+
+
+def test_lazy_loading_imports_and_root_help_commands() -> None:
+    import subprocess
+    import sys
+
+    probe = (
+        "import sys, fuckuestc_cli._entry; "
+        "assert 'typer' not in sys.modules; "
+        "assert 'httpx' not in sys.modules; "
+        "assert 'rich' not in sys.modules; "
+        "import fuckuestc_cli.main; "
+        "assert 'httpx' not in sys.modules; "
+        "assert 'rich' not in sys.modules; "
+        "assert 'fuckuestc_cli.commands.bbs' not in sys.modules; "
+        "assert 'fuckuestc_cli.commands.wiki' not in sys.modules; "
+        "print('OK')"
+    )
+    proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "OK"
+
+    res_help = runner.invoke(app, ["--help"])
+    assert res_help.exit_code == 0, res_help.output
+    for cmd_name in ("admin", "api", "auth", "bbs", "completion", "config", "upgrade", "wiki"):
+        assert cmd_name in res_help.stdout
+

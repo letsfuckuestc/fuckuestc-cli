@@ -14,15 +14,11 @@ import sys
 import time
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlsplit
-import webbrowser
-
-import httpx
 
 from . import __version__
 from .context import CliContext
 from .credentials import StoredCredentials, redact_text, save_credentials
 from .errors import CliError, ExitCode
-from .http_client import build_error_for_response
 
 DEFAULT_CLIENT_ID = "fuckuestc-cli"
 DEVICE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code"
@@ -118,6 +114,12 @@ def run_pkce_login(
     callback_timeout: float = 180.0,
 ) -> StoredCredentials:
     """Execute RFC 8252 loopback Authorization Code + PKCE S256 login flow."""
+    import webbrowser
+
+    import httpx
+
+    from .http_client import build_error_for_response
+
     account_url = ctx.profile.account_url.rstrip("/")
     token_endpoint = f"{account_url}/oauth/token"
     authorize_endpoint = f"{account_url}/oauth/authorize"
@@ -246,6 +248,10 @@ def run_device_code_login(
     client_id: str = DEFAULT_CLIENT_ID,
 ) -> tuple[StoredCredentials, dict[str, Any]]:
     """Execute RFC 8628 Device Authorization Grant flow with slow_down backoff."""
+    import httpx
+
+    from .http_client import build_error_for_response
+
     account_url = ctx.profile.account_url.rstrip("/")
     device_endpoint = f"{account_url}/oauth/device_authorization"
     token_endpoint = f"{account_url}/oauth/token"

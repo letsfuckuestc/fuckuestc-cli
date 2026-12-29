@@ -11,10 +11,12 @@ from pathlib import Path
 import re
 import sys
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import httpx
 import typer
+
+if TYPE_CHECKING:
+    import httpx
 
 from ..bbcode import (
     bbcode_to_markdown,
@@ -185,6 +187,8 @@ def _same_origin(a: httpx.URL, b: httpx.URL) -> bool:
 
 def _extract_transport(cli_ctx: Any) -> httpx.BaseTransport | None:
     """Discover an underlying httpx transport (e.g. MockTransport in unit tests) if attached."""
+    import httpx
+
     visited: set[int] = set()
 
     def _probe(obj: Any, depth: int) -> httpx.BaseTransport | None:
@@ -249,6 +253,8 @@ def _is_loopback_host(host: str) -> bool:
 
 def _open_external_redirect_client(cli_ctx: CliContext, target_url: httpx.URL) -> httpx.Client:
     """Create a clean, header-free httpx.Client respecting transport, --no-proxy, loopback, and socks:// env."""
+    import httpx
+
     rest_client = getattr(cli_ctx, "_client", None)
     if rest_client is not None:
         factory = getattr(rest_client, "new_external_http_client", None)

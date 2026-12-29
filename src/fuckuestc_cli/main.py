@@ -1,4 +1,4 @@
-"""Root Typer application, global option handling, completion, and exception -> exit code runner."""
+"""Root Typer application, lazy subcommand loader, global option hoisting, and exception -> exit code runner."""
 
 from __future__ import annotations
 
@@ -7,21 +7,61 @@ import sys
 from typing import Annotated, Any
 
 import typer
-from typer._completion_shared import get_completion_script
-from typer.core import TyperGroup
+from typer.core import TyperCommand, TyperGroup
 
 from . import __version__
-from .commands import admin as admin_cmd
-from .commands import auth as auth_cmd
-from .commands import config_cmd
-from .commands.raw_api import raw_api_command
 from .config import VALID_FORMATS
 from .context import CliContext, build_cli_context
 from .errors import CliError, ExitCode
 from .output import emit_error
-from .updater import maybe_notify_update, upgrade_command
 
 SUPPORTED_COMPLETION_SHELLS = ("bash", "zsh", "fish")
+
+# Lazy-loaded top-level subcommands: name -> (module_path, attr_name, kind, short_help)
+_LAZY_SUBCOMMANDS: dict[str, tuple[str, str, str, str]] = {
+    "config": (
+        "fuckuestc_cli.commands.config_cmd",
+        "app",
+        "typer",
+        "Manage CLI profiles and local configuration (~/.config/fuckuestc/config.toml).",
+    ),
+    "auth": (
+        "fuckuestc_cli.commands.auth",
+        "app",
+        "typer",
+        "Authenticate with account.fuckuestc.com and manage personal fuk_ API keys.",
+    ),
+    "admin": (
+        "fuckuestc_cli.commands.admin",
+        "app",
+        "typer",
+        "Manage users, roles, invites, sessions, and audit logs on account.fuckuestc.com.",
+    ),
+    "bbs": (
+        "fuckuestc_cli.commands.bbs",
+        "app",
+        "typer",
+        "Browse, search, download attachments, and manage bookmarks/progress on bbs.fuckuestc.com.",
+    ),
+    "wiki": (
+        "fuckuestc_cli.commands.wiki",
+        "app",
+        "typer",
+        "Read, curate, upload media, and manage artifacts/imports on fuckuestc.com.",
+    ),
+    "api": (
+        "fuckuestc_cli.commands.raw_api",
+        "raw_api_command",
+        "command",
+        "Send an authenticated raw HTTP request to account, wiki, or bbs.",
+    ),
+    "upgrade": (
+        "fuckuestc_cli.updater",
+        "upgrade_command",
+        "command",
+        "Check for updates or self-upgrade `fu` (`fuckuestc-cli`) to the latest verified wheel via `uv`.",
+    ),
+}
 
 # Global boolean flags and value flags that can safely appear anywhere before `--`
 # when the resolved leaf subcommand does not declare an option with the same name.
@@ -44,11 +84,22 @@ _HOISTABLE_VALUE_FLAGS = frozenset(
 )
 
 
+def _lookup_subcommand(group: Any, ctx: Any, name: str) -> Any:
+    commands = getattr(group, "commands", None)
+    if isinstance(commands, dict) and name in commands:
+        return commands[name]
+    get_cmd = getattr(group, "get_command", None)
+    if callable(get_cmd):
+        return get_cmd(ctx, name)
+    return None
+
+
 def _resolve_leaf_option_names(
-    root_group: TyperGroup, args: list[str]
+    root_group: TyperGroup, ctx: Any, args: list[str]
 ) -> tuple[set[str], set[str], int]:
     """Walk subcommand path in `args` to discover option flags owned by the leaf command.
 
+    Only loads the single top-level subcommand actually referenced in `args`.
     Returns (all_owned_opts, value_taking_owned_opts, first_subcommand_index).
     """
     cur: Any = root_group
@@ -65,11 +116,11 @@ def _resolve_leaf_option_names(
             else:
                 idx += 1
             continue
-        commands = getattr(cur, "commands", None)
-        if isinstance(commands, dict) and tok in commands:
+        sub = _lookup_subcommand(cur, ctx, tok)
+        if sub is not None:
             if cmd_start_idx is None:
                 cmd_start_idx = idx
-            cur = commands[tok]
+            cur = sub
             idx += 1
         else:
             break
@@ -90,10 +141,10 @@ def _resolve_leaf_option_names(
 
 
 def _hoist_global_options(
-    root_group: TyperGroup, args: list[str]
+    root_group: TyperGroup, ctx: Any, args: list[str]
 ) -> tuple[list[str], bool]:
     """Hoist unambiguous root options placed after subcommands; track whether --yes was seen."""
-    leaf_opts, leaf_value_opts, cmd_start_idx = _resolve_leaf_option_names(root_group, args)
+    leaf_opts, leaf_value_opts, cmd_start_idx = _resolve_leaf_option_names(root_group, ctx, args)
     prefix = list(args[:cmd_start_idx])
     hoisted: list[str] = []
     remaining: list[str] = []
@@ -156,11 +207,59 @@ def _hoist_global_options(
 
 
 class RootCliGroup(TyperGroup):
-    """Custom root TyperGroup translating CliError to exact ExitCode (0..8) in CLI and CliRunner."""
+    """Lazy-loading root TyperGroup translating CliError to exact ExitCode (0..8)."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._formatting_help = False
+
+    def list_commands(self, ctx: Any) -> list[str]:
+        return sorted(set(self.commands.keys()) | set(_LAZY_SUBCOMMANDS.keys()))
+
+    def format_help(self, ctx: Any, formatter: Any) -> None:
+        prev = self._formatting_help
+        self._formatting_help = True
+        try:
+            return super().format_help(ctx, formatter)
+        finally:
+            self._formatting_help = prev
+
+    def get_command(self, ctx: Any, cmd_name: str) -> Any:
+        existing = self.commands.get(cmd_name)
+        if existing is not None:
+            return existing
+
+        spec = _LAZY_SUBCOMMANDS.get(cmd_name)
+        if spec is None:
+            return None
+
+        mod_name, attr_name, kind, short_help = spec
+        if self._formatting_help:
+            return TyperCommand(name=cmd_name, help=short_help, short_help=short_help)
+
+        try:
+            mod = importlib.import_module(mod_name)
+        except ModuleNotFoundError as exc:
+            if exc.name == mod_name:
+                return None
+            raise
+
+        target = getattr(mod, attr_name)
+        if kind == "typer":
+            cmd = typer.main.get_group(target)
+            cmd.name = cmd_name
+        else:
+            wrapper = typer.Typer()
+            wrapper.command(cmd_name)(target)
+            cmd = typer.main.get_command(wrapper)
+            cmd.name = cmd_name
+
+        self.commands[cmd_name] = cmd
+        return cmd
 
     def parse_args(self, ctx: Any, args: list[str]) -> list[str]:
         if not getattr(ctx, "resilient_parsing", False) and args:
-            reordered, saw_yes = _hoist_global_options(self, list(args))
+            reordered, saw_yes = _hoist_global_options(self, ctx, list(args))
             ctx.meta["fu_saw_yes"] = saw_yes
             args = reordered
         return super().parse_args(ctx, args)
@@ -180,11 +279,19 @@ class RootCliGroup(TyperGroup):
                 raise typer.Exit(code=int(err.exit_code)) from err
 
             cli_ctx = ctx.obj if isinstance(getattr(ctx, "obj", None), CliContext) else None
-            if cli_ctx is not None:
-                maybe_notify_update(
-                    cli_ctx,
-                    invoked_subcommand=getattr(ctx, "invoked_subcommand", None),
-                )
+            if (
+                cli_ctx is not None
+                and not cli_ctx.quiet
+                and not cli_ctx.is_json
+                and cli_ctx.format != "json"
+                and cli_ctx.effective_format not in ("json", "jsonl", "plain")
+                and cli_ctx.app_config.auto_update_check
+            ):
+                invoked = getattr(ctx, "invoked_subcommand", None)
+                if invoked not in ("upgrade", "completion"):
+                    from .updater import maybe_notify_update
+
+                    maybe_notify_update(cli_ctx, invoked_subcommand=invoked)
             return result
         finally:
             cli_ctx = ctx.obj if isinstance(getattr(ctx, "obj", None), CliContext) else None
@@ -320,6 +427,8 @@ def completion_command(
     ],
 ) -> None:
     """Generate shell completion script for bash, zsh, or fish."""
+    from typer._completion_shared import get_completion_script
+
     norm = shell.strip().lower()
     if norm not in SUPPORTED_COMPLETION_SHELLS:
         raise CliError(
@@ -337,31 +446,14 @@ def completion_command(
     sys.stdout.flush()
 
 
-app.add_typer(config_cmd.app, name="config")
-app.add_typer(auth_cmd.app, name="auth")
-app.add_typer(admin_cmd.app, name="admin")
-app.command("api")(raw_api_command)
-app.command("upgrade")(upgrade_command)
-
-
-def _mount_optional_domain_apps() -> None:
-    """Mount bbs and wiki domain subcommands gracefully without failing if not yet written."""
-    for domain in ("bbs", "wiki"):
-        mod_name = f"fuckuestc_cli.commands.{domain}"
-        try:
-            mod = importlib.import_module(mod_name)
-        except ModuleNotFoundError as exc:
-            if exc.name != mod_name:
-                raise
-        else:
-            app.add_typer(mod.app, name=domain)
-
-
-_mount_optional_domain_apps()
-
-
 def run() -> None:
     """Console script entry point for both `fu` and `fuckuestc`."""
+    args = sys.argv[1:]
+    if len(args) == 1 and args[0] in ("-V", "--version"):
+        sys.stdout.write(f"fu (fuckuestc-cli) {__version__}\n")
+        sys.stdout.flush()
+        return
+
     try:
         app()
     except CliError as err:

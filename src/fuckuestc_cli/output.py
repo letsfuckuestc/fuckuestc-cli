@@ -8,9 +8,6 @@ import json
 import sys
 from typing import Any
 
-from rich.console import Console
-from rich.table import Table
-
 from .errors import CliError
 
 COLLECTION_CANDIDATE_KEYS = (
@@ -289,7 +286,6 @@ def emit_output(
         return
 
     # Default: human-friendly Rich table / key-value rendering
-    console = Console(file=sys.stdout, highlight=False)
     if markdown_text is not None and columns is None:
         sys.stdout.write(markdown_text if markdown_text.endswith("\n") else markdown_text + "\n")
         sys.stdout.flush()
@@ -299,6 +295,11 @@ def emit_output(
         sys.stdout.write(data if data.endswith("\n") else data + "\n")
         sys.stdout.flush()
         return
+
+    from rich.console import Console
+    from rich.table import Table
+
+    console = Console(file=sys.stdout, highlight=False)
 
     rows = _extract_rows(data, has_columns=columns is not None)
     if columns is not None:
