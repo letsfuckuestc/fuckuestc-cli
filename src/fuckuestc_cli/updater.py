@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Annotated, Any
+from urllib.parse import urlsplit
 
-import httpx
 import typer
 
 from . import __version__
@@ -23,6 +27,7 @@ from .http_client import build_error_for_response, get_test_transport
 
 UPDATE_CACHE_TTL_SECONDS = 21600  # 6 hours
 AUTO_CHECK_TIMEOUT_SECONDS = 1.5
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 _PROXY_ENV_KEYS = (
     "ALL_PROXY",
@@ -118,6 +123,8 @@ def fetch_and_cache_version_manifest(
     timeout: float,
 ) -> dict[str, Any]:
     """Fetch GET {wiki_url}/cli/version.json and persist update_check.json (0600)."""
+    import httpx
+
     manifest_url = manifest_url_for_context(cli_ctx)
     headers = {
         "User-Agent": f"fuckuestc-cli/{__version__}",
@@ -267,6 +274,92 @@ def _build_uv_subprocess_env(*, no_proxy: bool) -> dict[str, str]:
     return env
 
 
+def validate_sha256_hex(raw: str | None) -> str:
+    """Validate and normalize a 64-character lowercase SHA-256 hex digest (fail-closed)."""
+    cleaned = (raw or "").strip().lower()
+    if not _SHA256_HEX_RE.fullmatch(cleaned):
+        raise CliError(
+            "CLI version manifest is missing a valid 64-character SHA-256 checksum; refusing unverified upgrade.",
+            ExitCode.ERROR,
+            hint="Verify /cli/version.json contains a valid 64-hex 'sha256' digest before retrying.",
+        )
+    return cleaned
+
+
+def _safe_wheel_filename(wheel_url: str, version: str) -> str:
+    """Validate wheel URL scheme/host and extract a traversal-safe .whl filename."""
+    parsed = urlsplit(wheel_url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise CliError(
+            f"Invalid wheel URL '{wheel_url}': must be an http:// or https:// URL.",
+            ExitCode.ERROR,
+        )
+    raw_name = Path(parsed.path).name
+    if (
+        raw_name
+        and raw_name.endswith(".whl")
+        and "/" not in raw_name
+        and "\\" not in raw_name
+        and raw_name not in (".", "..")
+    ):
+        return raw_name
+    safe_ver = re.sub(r"[^A-Za-z0-9._+-]", "_", version) or "latest"
+    return f"fuckuestc_cli-{safe_ver}-py3-none-any.whl"
+
+
+def download_and_verify_wheel(
+    cli_ctx: CliContext,
+    wheel_url: str,
+    expected_sha256: str,
+    dest_dir: Path,
+    *,
+    filename: str,
+) -> Path:
+    """Download wheel into dest_dir and fail-closed unless SHA-256 matches expected_sha256."""
+    import httpx
+
+    normalized_expected = validate_sha256_hex(expected_sha256)
+    dest_path = dest_dir / filename
+    headers = {
+        "User-Agent": f"fuckuestc-cli/{__version__}",
+        "Accept": "application/octet-stream, */*;q=0.8",
+    }
+    hasher = hashlib.sha256()
+    dl_timeout = max(float(cli_ctx.timeout), 60.0)
+
+    try:
+        with cli_ctx.client.new_external_http_client(wheel_url, timeout=dl_timeout) as http:
+            with http.stream("GET", wheel_url, headers=headers, follow_redirects=True) as resp:
+                if resp.status_code >= 400:
+                    resp.read()
+                    raise build_error_for_response(resp)
+                with dest_path.open("wb") as fh:
+                    for chunk in resp.iter_bytes(chunk_size=65536):
+                        if chunk:
+                            fh.write(chunk)
+                            hasher.update(chunk)
+    except CliError:
+        dest_path.unlink(missing_ok=True)
+        raise
+    except (httpx.RequestError, OSError) as exc:
+        dest_path.unlink(missing_ok=True)
+        raise CliError(
+            f"Failed to download CLI wheel from '{wheel_url}': {exc}",
+            ExitCode.ERROR,
+        ) from exc
+
+    actual_sha256 = hasher.hexdigest().lower()
+    if not hmac.compare_digest(actual_sha256, normalized_expected):
+        dest_path.unlink(missing_ok=True)
+        raise CliError(
+            f"SHA-256 checksum mismatch for {filename} "
+            f"(expected {normalized_expected}, got {actual_sha256}); refusing to install.",
+            ExitCode.ERROR,
+            hint="The downloaded wheel did not match the manifest digest. Retry later or check /cli/SHA256SUMS.",
+        )
+    return dest_path
+
+
 def upgrade_command(
     ctx: typer.Context,
     check: Annotated[
@@ -278,13 +371,14 @@ def upgrade_command(
         typer.Option("--force", help="Reinstall the latest wheel even if already on the latest version."),
     ] = False,
 ) -> None:
-    """Check for updates or self-upgrade `fu` (`fuckuestc-cli`) to the latest wheel via `uv`."""
+    """Check for updates or self-upgrade `fu` (`fuckuestc-cli`) to the latest verified wheel via `uv`."""
     cli_ctx = get_context(ctx)
     manifest = fetch_and_cache_version_manifest(cli_ctx, timeout=cli_ctx.timeout)
 
     latest_version = str(manifest["latest_version"])
     wheel_url = str(manifest["wheel_url"])
     install_script_url = str(manifest["install_script_url"])
+    sha256_raw = manifest.get("sha256")
     update_available = parse_version(latest_version) > parse_version(__version__)
 
     if check:
@@ -295,6 +389,7 @@ def upgrade_command(
                 "update_available": update_available,
                 "wheel_url": wheel_url,
                 "install_script_url": install_script_url,
+                "sha256": sha256_raw,
             },
             title="CLI Update Check",
         )
@@ -313,6 +408,9 @@ def upgrade_command(
         )
         return
 
+    expected_sha256 = validate_sha256_hex(sha256_raw)
+    wheel_filename = _safe_wheel_filename(wheel_url, latest_version)
+
     if cli_ctx.dry_run:
         cli_ctx.emit(
             {
@@ -320,6 +418,7 @@ def upgrade_command(
                 "current_version": __version__,
                 "target_version": latest_version,
                 "wheel_url": wheel_url,
+                "sha256": expected_sha256,
             },
             title="CLI Upgrade Plan",
         )
@@ -333,30 +432,38 @@ def upgrade_command(
             hint=f"Run `curl -fsSL {install_script_url} | sh` to install uv and upgrade fu.",
         )
 
-    cmd = [
-        uv_bin,
-        "tool",
-        "install",
-        "--force",
-        "--reinstall",
-        "--refresh",
-        wheel_url,
-    ]
     sub_env = _build_uv_subprocess_env(no_proxy=cli_ctx.no_proxy)
-    proc = subprocess.run(
-        cmd,
-        env=sub_env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()
-        raise CliError(
-            f"Self-upgrade via uv failed (exit {proc.returncode}): {detail}",
-            ExitCode.ERROR,
-            hint=f"Retry manually with: curl -fsSL {install_script_url} | sh",
+    with tempfile.TemporaryDirectory(prefix="fuckuestc-upgrade-") as tmp_dir:
+        verified_wheel_path = download_and_verify_wheel(
+            cli_ctx,
+            wheel_url,
+            expected_sha256,
+            Path(tmp_dir),
+            filename=wheel_filename,
         )
+        cmd = [
+            uv_bin,
+            "tool",
+            "install",
+            "--force",
+            "--reinstall",
+            "--refresh",
+            str(verified_wheel_path),
+        ]
+        proc = subprocess.run(
+            cmd,
+            env=sub_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()
+            raise CliError(
+                f"Self-upgrade via uv failed (exit {proc.returncode}): {detail}",
+                ExitCode.ERROR,
+                hint=f"Retry manually with: curl -fsSL {install_script_url} | sh",
+            )
 
     try:
         save_update_cache(
@@ -376,6 +483,7 @@ def upgrade_command(
             "previous_version": __version__,
             "version": latest_version,
             "wheel_url": wheel_url,
+            "sha256": expected_sha256,
         },
         title="CLI Upgraded",
     )

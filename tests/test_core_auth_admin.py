@@ -1182,18 +1182,26 @@ def test_fu_upgrade_check_and_install(
     install_mock_transport: Callable[[Callable[[httpx.Request], httpx.Response]], httpx.MockTransport],
 ) -> None:
     manifest_version = "0.1.3"
+    wheel_bytes = b"PK\x03\x04fake-verified-wheel-bytes-0.2.0"
+    wheel_sha256 = hashlib.sha256(wheel_bytes).hexdigest()
+    manifest_sha256: str | None = wheel_sha256
+    wheel_downloads = 0
 
     def handler(req: httpx.Request) -> httpx.Response:
-        assert req.url.path == "/cli/version.json"
-        return httpx.Response(
-            200,
-            json={
+        nonlocal wheel_downloads
+        if req.url.path == "/cli/version.json":
+            payload: dict[str, Any] = {
                 "version": manifest_version,
                 "wheel_url": f"https://fuckuestc.com/cli/fuckuestc_cli-{manifest_version}-py3-none-any.whl",
                 "install_script_url": "https://fuckuestc.com/cli/install.sh",
-                "sha256": "cafebabe" * 8,
-            },
-        )
+            }
+            if manifest_sha256 is not None:
+                payload["sha256"] = manifest_sha256
+            return httpx.Response(200, json=payload)
+        if req.url.path == f"/cli/fuckuestc_cli-{manifest_version}-py3-none-any.whl":
+            wheel_downloads += 1
+            return httpx.Response(200, content=wheel_bytes)
+        raise AssertionError(f"Unexpected request {req.url}")
 
     install_mock_transport(handler)
 
@@ -1204,6 +1212,7 @@ def test_fu_upgrade_check_and_install(
     assert chk_json["current_version"] == "0.1.3"
     assert chk_json["latest_version"] == "0.1.3"
     assert chk_json["update_available"] is False
+    assert chk_json["sha256"] == wheel_sha256
 
     r_noop = cli_runner.invoke(app, ["upgrade", "--json"])
     assert r_noop.exit_code == ExitCode.OK
@@ -1211,12 +1220,17 @@ def test_fu_upgrade_check_and_install(
     assert noop_json["updated"] is False
     assert noop_json["message"] == "当前已是最新版本"
 
-    # 2) Newer version available (0.2.0): invokes `uv tool install --force --reinstall --refresh <wheel_url>`
+    # 2) Newer version available (0.2.0): downloads wheel, verifies SHA-256, and invokes uv on verified local file
     manifest_version = "0.2.0"
     recorded_cmds: list[list[str]] = []
+    seen_local_bytes: list[bytes] = []
 
     def fake_subprocess_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         recorded_cmds.append(list(cmd))
+        local_wheel = Path(cmd[-1])
+        assert local_wheel.is_file()
+        assert local_wheel.name == "fuckuestc_cli-0.2.0-py3-none-any.whl"
+        seen_local_bytes.append(local_wheel.read_bytes())
         return subprocess.CompletedProcess(cmd, 0, stdout="Installed fuckuestc-cli 0.2.0", stderr="")
 
     monkeypatch.setattr("fuckuestc_cli.updater.find_uv_binary", lambda: "/usr/local/bin/uv")
@@ -1231,17 +1245,38 @@ def test_fu_upgrade_check_and_install(
         "previous_version": "0.1.3",
         "version": "0.2.0",
         "wheel_url": "https://fuckuestc.com/cli/fuckuestc_cli-0.2.0-py3-none-any.whl",
+        "sha256": wheel_sha256,
     }
-    assert recorded_cmds == [
-        [
-            "/usr/local/bin/uv",
-            "tool",
-            "install",
-            "--force",
-            "--reinstall",
-            "--refresh",
-            "https://fuckuestc.com/cli/fuckuestc_cli-0.2.0-py3-none-any.whl",
-        ]
+    assert wheel_downloads == 1
+    assert seen_local_bytes == [wheel_bytes]
+    assert len(recorded_cmds) == 1
+    assert recorded_cmds[0][:6] == [
+        "/usr/local/bin/uv",
+        "tool",
+        "install",
+        "--force",
+        "--reinstall",
+        "--refresh",
     ]
+    installed_temp_path = Path(recorded_cmds[0][6])
+    assert not installed_temp_path.exists()  # temp dir cleaned up after install
+
+    # 3) Tampered wheel bytes (SHA-256 mismatch) MUST fail closed and NEVER invoke uv!
+    recorded_cmds.clear()
+    manifest_sha256 = "0" * 64
+    r_bad_hash = cli_runner.invoke(app, ["upgrade", "--json"])
+    assert r_bad_hash.exit_code == ExitCode.ERROR
+    assert "SHA-256 checksum mismatch" in _combined_err(r_bad_hash)
+    assert recorded_cmds == []
+
+    # 4) Missing or malformed SHA-256 in manifest MUST fail closed without downloading or invoking uv!
+    downloads_before = wheel_downloads
+    for bad_digest in (None, "", "not-a-sha256", "abcd1234"):
+        manifest_sha256 = bad_digest
+        r_missing = cli_runner.invoke(app, ["upgrade", "--json"])
+        assert r_missing.exit_code == ExitCode.ERROR
+        assert "SHA-256" in _combined_err(r_missing)
+        assert recorded_cmds == []
+        assert wheel_downloads == downloads_before
 
 
